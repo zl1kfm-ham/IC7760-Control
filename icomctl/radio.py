@@ -1,0 +1,668 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# IC7760 Control - Copyright (C) 2026 the IC7760 Control contributors
+"""RadioController: owns a transport, polls the radio, decodes CI-V into Qt signals."""
+from __future__ import annotations
+
+import logging
+import time
+
+import numpy as np
+from PySide6.QtCore import QObject, QTimer, Signal
+
+from . import civ
+from .scheduler import PRIO_POLL, PRIO_PTT, PRIO_READ, PRIO_SET, CivScheduler, Command
+from .transports import Transport
+
+MAIN, SUB = 0, 1
+log = logging.getLogger("icomctl.radio")
+
+METER_NAMES = {
+    civ.MTR_S: "S", civ.MTR_PO: "Po", civ.MTR_SWR: "SWR", civ.MTR_ALC: "ALC",
+    civ.MTR_COMP: "COMP", civ.MTR_VD: "Vd", civ.MTR_ID: "Id",
+}
+# Transmit-side levels: one setting for the whole radio
+LEVEL_NAMES = {civ.LVL_RFPOWER: "PWR", civ.LVL_MICGAIN: "MIC"}
+LEVEL_CODES = {v: k for k, v in LEVEL_NAMES.items()}
+
+# Receive functions that exist separately for MAIN and SUB; sent as 29 <rx> <cmd> [sub] <data>.
+# kind: "level" = 2-byte BCD 0-255, "func" = 1 raw byte, "bcd1" = 1-byte BCD.
+RX_FUNCS: dict[str, tuple[str, int, int | None]] = {
+    "AF": ("level", civ.CMD_LEVEL, civ.LVL_AF),
+    "RF": ("level", civ.CMD_LEVEL, civ.LVL_RF),
+    "SQL": ("level", civ.CMD_LEVEL, civ.LVL_SQL),
+    "NR_LVL": ("level", civ.CMD_LEVEL, civ.LVL_NR),
+    "NB_LVL": ("level", civ.CMD_LEVEL, civ.LVL_NB),
+    "PBT_IN": ("level", civ.CMD_LEVEL, civ.LVL_PBT_IN),
+    "PBT_OUT": ("level", civ.CMD_LEVEL, civ.LVL_PBT_OUT),
+    "NOTCH_POS": ("level", civ.CMD_LEVEL, civ.LVL_NOTCH_POS),
+    "PREAMP": ("func", civ.CMD_FUNC, civ.FN_PREAMP),
+    "AGC": ("func", civ.CMD_FUNC, civ.FN_AGC),
+    "NB": ("func", civ.CMD_FUNC, civ.FN_NB),
+    "NR": ("func", civ.CMD_FUNC, civ.FN_NR),
+    "ANF": ("func", civ.CMD_FUNC, civ.FN_ANF),
+    "MNF": ("func", civ.CMD_FUNC, civ.FN_MNF),
+    "ATT": ("bcd1", civ.CMD_ATT, None),
+    "WIDTH": ("bcd1", civ.CMD_EXT, civ.EXT_FILTER_WIDTH),
+}
+RX_FUNC_BY_CODE = {(cmd, sub): name for name, (_k, cmd, sub) in RX_FUNCS.items()}
+
+# Functions that apply to the whole radio (transmit side, keyer, ATU, lock).
+GLOBAL_FUNCS: dict[str, tuple[str, int, int]] = {
+    "ATU": ("func", civ.CMD_TX, 0x01),          # 1C 01: 00 off, 01 on, 02 start tune
+    "VOX": ("func", civ.CMD_FUNC, 0x46),
+    "VOX_GAIN": ("level", civ.CMD_LEVEL, 0x16),
+    "COMP": ("func", civ.CMD_FUNC, 0x44),       # speech compressor
+    "COMP_LVL": ("level", civ.CMD_LEVEL, 0x0E),
+    "MON": ("func", civ.CMD_FUNC, 0x45),        # transmit monitor
+    "MON_LVL": ("level", civ.CMD_LEVEL, 0x15),
+    "BKIN": ("func", civ.CMD_FUNC, 0x47),       # 00 off, 01 semi, 02 full
+    "KEY_SPEED": ("level", civ.CMD_LEVEL, 0x0C),
+    "CW_PITCH": ("level", civ.CMD_LEVEL, 0x09),
+    "LOCK": ("func", civ.CMD_FUNC, 0x50),       # dial lock
+}
+GLOBAL_BY_CODE = {(cmd, sub): name for name, (_k, cmd, sub) in GLOBAL_FUNCS.items()}
+
+
+def _encode_value(kind: str, value: int) -> bytes:
+    if kind == "level":
+        return civ.int_to_bcd_be(max(0, min(255, value)), 2)
+    if kind == "bcd1":
+        return civ.int_to_bcd_be(max(0, min(99, value)), 1)
+    return bytes([value & 0xFF])
+
+
+def _decode_value(kind: str, data: bytes) -> int | None:
+    if not data:
+        return None
+    if kind == "level":
+        return civ.bcd_be_to_int(data[:2]) if len(data) >= 2 else None
+    if kind == "bcd1":
+        return civ.bcd_be_to_int(data[:1])
+    return data[0]
+
+
+class RadioController(QObject):
+    connected = Signal(str)
+    disconnected = Signal(str)
+    freqChanged = Signal(int, int)            # receiver, Hz
+    modeChanged = Signal(int, str, int, bool)  # receiver, mode name, filter 1-3, data mode
+    rxFuncChanged = Signal(int, str, int)     # receiver, RX_FUNCS name, value
+    funcChanged = Signal(str, int)            # GLOBAL_FUNCS name, value
+    filterWidthChanged = Signal(int, int)     # receiver, passband width Hz
+    ritChanged = Signal(str, int)             # "RIT" on/off, "DTX" on/off, "OFFSET" Hz
+    scopeSettingChanged = Signal(int, str, object)  # receiver, "mode"/"span"/"ref"/"speed"/"hold", value
+    meterChanged = Signal(str, int)           # name, raw 0-255
+    levelChanged = Signal(str, int)           # name, raw 0-255
+    txChanged = Signal(bool)
+    splitChanged = Signal(bool)
+    scopeFrame = Signal(int, int, int, object)  # receiver, low Hz, high Hz, np.ndarray[uint8]
+    log = Signal(str)
+    selectedChanged = Signal(int)             # radio's MAIN/SUB operating band changed
+    subRxChanged = Signal(bool)               # SUB receiver (dual watch) on/off
+    addressDetected = Signal(int)
+    captureFinished = Signal(str)             # path
+
+    audioFrame = Signal(object, int)          # receive audio: np.float32 samples, sample rate
+    dataOffModChanged = Signal(int)           # DATA OFF MOD value read from the radio
+    dataModChanged = Signal(int)              # DATA MOD value read from the radio
+    aboutToDisconnect = Signal()              # last chance to queue "put it back" commands
+
+    _rx_bytes = Signal(bytes)                 # thread -> Qt marshalling
+    _rx_error = Signal(str)
+    _rx_audio = Signal(object, int)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.transport: Transport | None = None
+        self.radio_addr = civ.DEFAULT_RADIO_ADDR
+        self.ctrl_addr = civ.DEFAULT_CONTROLLER_ADDR
+        self.parser = civ.FrameParser()
+        self.freq = [0, 0]
+        self.mode = ["", ""]
+        self.filter = [1, 1]
+        self.data = [False, False]
+        self.width = [0, 0]
+        self.rx_funcs: list[dict[str, int]] = [{}, {}]
+        self.tx = False
+        self.selected = MAIN
+        self.sub_rx = True
+        self._scope_buf: dict[int, dict] = {}
+        self._scope_len: dict[int, int] = {}
+        self.scope_center: dict[int, bool] = {}   # receiver -> last sweep was centre mode
+        self.scope_stats = {"ok": 0, "dropped": 0, "bad": 0, "resized": 0}
+        self.capture_file = None
+        self.capture_until = 0.0
+        self._tick = 0
+        self.sched = CivScheduler(self._write_cmd)
+        self.sched.on_problem = self._on_problem
+        self._rx_meters_ok = True         # per-receiver S-meter reads (29 xx 15 02) accepted?
+        self._rx_meter_fails = 0
+        self.func_values: dict[str, int] = {}
+        # latest readings, for anything that asks (CAT server, etc.)
+        self.meter_values: dict[str, int] = {}
+        self.level_values: dict[str, int] = {}
+        self.split = False
+        self.meterChanged.connect(self.meter_values.__setitem__)
+        self.levelChanged.connect(self.level_values.__setitem__)
+        self.splitChanged.connect(lambda on: setattr(self, "split", on))
+        self._problem_counts: dict[bytes, int] = {}
+        self.log.connect(lambda m: log.info("%s", m))
+
+        self._poll = QTimer(self)
+        self._poll.setInterval(100)
+        self._poll.timeout.connect(self._poll_once)
+        self._pump_timer = QTimer(self)      # catches reply timeouts between polls
+        self._pump_timer.setInterval(25)
+        self._pump_timer.timeout.connect(self.sched.pump)
+        self._rx_bytes.connect(self._on_bytes)
+        self._rx_error.connect(self._on_error)
+        self._rx_audio.connect(self.audioFrame)
+
+    # ------------------------------------------------------------ connection
+    def connect_radio(self, transport: Transport, radio_addr: int) -> None:
+        self.disconnect_radio()
+        self.radio_addr = radio_addr
+        self.parser = civ.FrameParser()
+        self.sched.clear()
+        transport.on_data = self._rx_bytes.emit
+        transport.on_error = self._rx_error.emit
+        transport.on_audio = self._rx_audio.emit
+        transport.open()
+        self.transport = transport
+        # Ask "who is there" on the broadcast address; the reply carries the radio's real CI-V address
+        transport.write(civ.encode(0x00, civ.CMD_READ_ID, 0x00, ctrl=self.ctrl_addr))
+        self._start_scope()
+        self.read_scope_settings()
+        self._poll.start()
+        self._pump_timer.start()
+        log.info("connected via %s, CI-V address %02Xh", transport.name, radio_addr)
+        self.connected.emit(f"{transport.name} @ CI-V {radio_addr:02X}h")
+
+    def disconnect_radio(self, reason: str = "Disconnected") -> None:
+        self._poll.stop()
+        self._pump_timer.stop()
+        self.stop_capture()
+        if self.transport:
+            self.aboutToDisconnect.emit()
+            # send queued settings now (e.g. restoring AF and DATA OFF MOD) - no waiting for replies
+            for c in self.sched.drain_sets():
+                try:
+                    self._write_cmd(c)
+                except Exception:
+                    pass
+        self.sched.clear()
+        if self.transport:
+            try:   # sent directly: the queue is about to go away
+                self.transport.write(civ.encode(self.radio_addr, civ.CMD_SCOPE, civ.SCOPE_OUTPUT, 0x00,
+                                                ctrl=self.ctrl_addr))
+            except Exception:
+                pass
+            self.transport.close()
+            self.transport = None
+            log.info("disconnected: %s; scheduler %s; scope %s", reason, self.sched.stats, self.scope_stats)
+            self.disconnected.emit(reason)
+
+    @property
+    def is_connected(self) -> bool:
+        return self.transport is not None
+
+    def _on_error(self, msg: str) -> None:
+        self.log.emit(msg)
+        self.disconnect_radio(msg)
+
+    def _on_problem(self, what: str, c: Command) -> None:
+        if (self._rx_meters_ok and c.cmd == civ.CMD_RX and len(c.payload) >= 2
+                and c.payload[1] == civ.CMD_METER):
+            self._rx_meter_fails += 1
+            if self._rx_meter_fails >= 3:
+                self._rx_meters_ok = False
+                log.warning("radio won't read S-meters per receiver; using one S-meter "
+                            "for the selected receiver")
+                self.log.emit("This radio reads one S-meter (the selected receiver)")
+        self._log_problem(what, c)
+
+    # -- global (not per-receiver) functions: ATU, VOX, compressor, monitor, break-in, keyer...
+    def set_func(self, name: str, value: int) -> None:
+        kind, cmd, sub = GLOBAL_FUNCS[name]
+        self.send(cmd, sub, _encode_value(kind, value), key=("g", name))
+        if name != "ATU" or value != 2:          # TUNE is an action, not a state
+            self.func_values[name] = value
+            self.funcChanged.emit(name, value)
+
+    def read_func(self, name: str, prio: int = PRIO_POLL) -> None:
+        _kind, cmd, sub = GLOBAL_FUNCS[name]
+        self.read(cmd, sub, key=("g", name), prio=prio)
+
+    def _log_problem(self, what: str, c: Command) -> None:
+        """Log commands the radio refuses or ignores (first 3 of each, then every 50th)."""
+        frame = civ.encode(self.radio_addr, c.cmd, *c.payload, ctrl=self.ctrl_addr)
+        sig = frame[4:8]   # command + first bytes identifies "the same" command
+        n = self._problem_counts.get(sig, 0) + 1
+        self._problem_counts[sig] = n
+        if n <= 3 or n % 50 == 0:
+            log.warning("%s: %s (x%d)", what, frame.hex(" "), n)
+
+    # ------------------------------------------------------------ sending
+    def _write_cmd(self, c: Command) -> None:
+        if self.transport:
+            self.transport.write(civ.encode(self.radio_addr, c.cmd, *c.payload, ctrl=self.ctrl_addr))
+
+    def send(self, cmd: int, *payload, key=None, prio: int = PRIO_SET) -> None:
+        """Queue a set command (see scheduler.py for ordering/coalescing rules)."""
+        if not self.transport:
+            return
+        self.sched.submit_set(cmd, *payload, key=key, prio=prio)
+        self.sched.pump()
+
+    def read(self, cmd: int, *payload, key=None, prio: int = PRIO_POLL) -> None:
+        if not self.transport:
+            return
+        self.sched.submit_read(cmd, *payload, key=key, prio=prio)
+
+    def set_freq(self, rx: int, hz: int) -> None:
+        hz = max(30_000, min(60_000_000, int(hz)))
+        self.send(civ.CMD_SEL_FREQ, rx, civ.freq_to_bcd(hz), key=("freq", rx))
+        self.freq[rx] = hz
+        self.freqChanged.emit(rx, hz)
+
+    def set_mode(self, rx: int, mode: str, filt: int | None = None, data: bool | None = None) -> None:
+        """Mode, DATA flag and filter go in one 26 frame: writing them separately can clear DATA."""
+        code = civ.MODE_CODES[mode]
+        f = filt or self.filter[rx]
+        d = self.data[rx] if data is None else data
+        if mode not in ("LSB", "USB", "AM", "FM"):
+            d = False                       # DATA only exists for SSB/AM/FM
+        self.send(civ.CMD_SEL_MODE, rx, code, 0x01 if d else 0x00, f, key=("mode", rx))
+        self.mode[rx], self.filter[rx], self.data[rx] = mode, f, d
+        self.modeChanged.emit(rx, mode, f, d)
+        self.read_rx(rx, "WIDTH", prio=PRIO_READ)   # width depends on mode + FIL
+
+    # -- per-receiver functions (29 prefix) --
+    def set_rx(self, rx: int, name: str, value: int) -> None:
+        kind, cmd, sub = RX_FUNCS[name]
+        head = (rx, cmd) if sub is None else (rx, cmd, sub)
+        self.send(civ.CMD_RX, *head, _encode_value(kind, value), key=("rx", rx, name))
+        self.rx_funcs[rx][name] = value
+        self.rxFuncChanged.emit(rx, name, value)     # keep every control showing it in step
+        if name == "WIDTH":
+            hz = civ.filter_width_hz(self.mode[rx], value)
+            if hz:
+                self.width[rx] = hz
+                self.filterWidthChanged.emit(rx, hz)
+
+    def read_rx(self, rx: int, name: str, prio: int = PRIO_POLL) -> None:
+        _kind, cmd, sub = RX_FUNCS[name]
+        head = (rx, cmd) if sub is None else (rx, cmd, sub)
+        self.read(civ.CMD_RX, *head, key=("rx", rx, name), prio=prio)
+
+    def set_width_hz(self, rx: int, hz: int) -> None:
+        self.set_rx(rx, "WIDTH", civ.filter_width_index(self.mode[rx], hz))
+
+    # -- transmit audio source (IC-7760 menu item 129 = DATA OFF MOD; 00 MIC, 01 USB, 09 LAN) --
+    def read_data_off_mod(self) -> None:
+        self.read(civ.CMD_EXT, 0x05, 0x01, 0x29, key="data-off-mod", prio=PRIO_READ)
+
+    def set_data_off_mod(self, value: int) -> None:
+        self.send(civ.CMD_EXT, 0x05, 0x01, 0x29, value, key="data-off-mod")
+        log.info("DATA OFF MOD -> %02X", value)
+
+    # menu item 130 = DATA MOD: the audio input used in data modes (USB-D etc.)
+    def read_data_mod(self) -> None:
+        self.read(civ.CMD_EXT, 0x05, 0x01, 0x30, key="data-mod", prio=PRIO_READ)
+
+    def set_data_mod(self, value: int) -> None:
+        self.send(civ.CMD_EXT, 0x05, 0x01, 0x30, value, key="data-mod")
+        log.info("DATA MOD -> %02X", value)
+
+    # -- RIT / delta-TX (act on the selected receiver) --
+    def set_rit(self, on: bool) -> None:
+        self.send(civ.CMD_RIT, 0x01, 0x01 if on else 0x00, key="rit-on")
+
+    def set_dtx(self, on: bool) -> None:
+        self.send(civ.CMD_RIT, 0x02, 0x01 if on else 0x00, key="dtx-on")
+
+    def set_rit_offset(self, hz: int) -> None:
+        hz = max(-9999, min(9999, int(hz)))
+        self.send(civ.CMD_RIT, 0x00, civ.freq_to_bcd(abs(hz), 2), 0x01 if hz < 0 else 0x00, key="rit-hz")
+
+    # -- scope --
+    def set_scope(self, rx: int, name: str, value) -> None:
+        if name == "mode":
+            self.send(civ.CMD_SCOPE, civ.SCOPE_MODE, rx, int(value), key=("scope", rx, name))
+        elif name == "speed":
+            self.send(civ.CMD_SCOPE, civ.SCOPE_SPEED, rx, int(value), key=("scope", rx, name))
+        elif name == "hold":
+            self.send(civ.CMD_SCOPE, civ.SCOPE_HOLD, rx, 0x01 if value else 0x00, key=("scope", rx, name))
+        elif name == "ref":
+            self.send(civ.CMD_SCOPE, civ.SCOPE_REF, rx, civ.scope_ref_bytes(float(value)), key=("scope", rx, name))
+        elif name == "edge":
+            self.send(civ.CMD_SCOPE, civ.SCOPE_EDGE, rx, civ.int_to_bcd_be(int(value), 1), key=("scope", rx, name))
+        elif name == "span":
+            self.set_scope_span(rx, int(value))
+
+    def _start_scope(self) -> None:
+        """Scope on, waveform data out over CI-V, and DUAL scope: the IC-7760 only streams
+        the scope(s) it is showing, so in single-scope mode SUB never sends a sweep."""
+        self.send(civ.CMD_SCOPE, civ.SCOPE_ONOFF, 0x01)
+        self.send(civ.CMD_SCOPE, civ.SCOPE_OUTPUT, 0x01)
+        self.set_scope_dual(True)
+
+    def set_scope_dual(self, on: bool) -> None:
+        self.send(civ.CMD_SCOPE, civ.SCOPE_SINGLE_DUAL, 0x01 if on else 0x00, key="scope-dual")
+
+    def read_scope_settings(self) -> None:
+        for rx in (MAIN, SUB):
+            for sub in (civ.SCOPE_MODE, civ.SCOPE_SPAN, civ.SCOPE_REF, civ.SCOPE_SPEED, civ.SCOPE_HOLD):
+                self.read(civ.CMD_SCOPE, sub, rx, key=("scope-read", rx, sub), prio=PRIO_READ)
+
+    def select_receiver(self, rx: int) -> None:
+        """Make MAIN (07 D0) or SUB (07 D1) the operating band; read back with 07 D2."""
+        self.selected = rx
+        self.send(civ.CMD_VFO, 0xD0 + rx, key="vfo-select")
+        self.read(civ.CMD_VFO, 0xD2, key="vfo-select", prio=PRIO_READ)
+        log.info("select %s", "SUB" if rx else "MAIN")
+
+    def set_sub_rx(self, on: bool) -> None:
+        """SUB receiver on/off (dual watch): 07 C1 on, 07 C0 off, read with 07 C2."""
+        self.send(civ.CMD_VFO, 0xC1 if on else 0xC0, key="sub-rx")
+        if on:
+            self.set_scope_dual(True)     # so the SUB scope streams too
+        self.read(civ.CMD_VFO, 0xC2, key="sub-rx", prio=PRIO_READ)
+        self.sub_rx = on
+        self.subRxChanged.emit(on)
+        log.info("SUB receiver %s", "on" if on else "off")
+
+    def swap_main_sub(self) -> None:
+        self.send(civ.CMD_VFO, 0xB0)
+        for rx in (MAIN, SUB):   # refresh both readouts promptly after the swap
+            self.read(civ.CMD_SEL_FREQ, rx, key=("freq", rx), prio=PRIO_READ)
+            self.read(civ.CMD_SEL_MODE, rx, key=("mode", rx), prio=PRIO_READ)
+
+    def set_level(self, name: str, value: int) -> None:
+        code = LEVEL_CODES[name]
+        self.send(civ.CMD_LEVEL, code, civ.int_to_bcd_be(max(0, min(255, value))), key=("lvl", code))
+
+    def set_ptt(self, on: bool) -> None:
+        self.send(civ.CMD_TX, 0x00, 0x01 if on else 0x00, key="ptt", prio=PRIO_PTT)
+        self.tx = on
+        self.txChanged.emit(on)
+
+    # -- CW keyer: 17 <text> sends up to 30 characters with the radio's own keyer
+    #    (key speed and break-in as set on the radio); 17 FF stops sending
+    def send_cw(self, text: str) -> None:
+        data = text.encode("ascii", "ignore")
+        for i in range(0, len(data), 30):
+            self.send(civ.CMD_SEND_CW, data[i:i + 30])
+        log.info("CW send %r", text)
+
+    def stop_cw(self) -> None:
+        self.send(civ.CMD_SEND_CW, 0xFF, prio=PRIO_PTT)
+
+    def set_split(self, on: bool) -> None:
+        self.send(civ.CMD_SPLIT, 0x01 if on else 0x00, key="split")
+
+    def set_scope_span(self, rx: int, half_span_hz: int) -> None:
+        self.send(civ.CMD_SCOPE, civ.SCOPE_SPAN, rx, civ.freq_to_bcd(half_span_hz), key=("span", rx))
+
+    # ------------------------------------------------------------ polling
+    def _poll_once(self) -> None:
+        self._tick += 1
+        t = self._tick
+        if self.tx:
+            for m in (civ.MTR_PO, civ.MTR_SWR, civ.MTR_ALC, civ.MTR_COMP):
+                self.read(civ.CMD_METER, m, key=("mtr", m))
+        elif self._rx_meters_ok:
+            # one S-meter per receiver: 29 <rx> 15 02
+            self.read(civ.CMD_RX, MAIN, civ.CMD_METER, civ.MTR_S, key=("smtr", MAIN))
+            if self.sub_rx:
+                self.read(civ.CMD_RX, SUB, civ.CMD_METER, civ.MTR_S, key=("smtr", SUB))
+        else:
+            # radio refused per-receiver meter reads: plain 15 02 = the selected receiver
+            self.read(civ.CMD_METER, civ.MTR_S, key=("mtr", civ.MTR_S))
+        if t % 20 == 15:
+            for name in GLOBAL_FUNCS:
+                self.read_func(name)
+        if t % 3 == 0:
+            for rx in (MAIN, SUB):
+                self.read(civ.CMD_SEL_FREQ, rx, key=("freq", rx), prio=PRIO_READ)
+        if t % 6 == 0:
+            for rx in (MAIN, SUB):
+                self.read(civ.CMD_SEL_MODE, rx, key=("mode", rx), prio=PRIO_READ)
+            self.read(civ.CMD_TX, 0x00, key="ptt", prio=PRIO_READ)
+            self.read(civ.CMD_VFO, 0xD2, key="vfo-select")     # follow the radio's MAIN/SUB key
+            self.read(civ.CMD_VFO, 0xC2, key="sub-rx")         # and its SUB receiver on/off
+        if t % 10 == 0:
+            self.read(civ.CMD_METER, civ.MTR_VD, key=("mtr", civ.MTR_VD))
+            self.read(civ.CMD_METER, civ.MTR_ID, key=("mtr", civ.MTR_ID))
+        if t % 10 == 5:
+            for rx in (MAIN, SUB):
+                self.read_rx(rx, "WIDTH")
+        if t % 20 == 1:
+            for code in LEVEL_NAMES:
+                self.read(civ.CMD_LEVEL, code, key=("lvl", code))
+            self.read(civ.CMD_SPLIT, key="split")
+            for sub in (0x00, 0x01, 0x02):
+                self.read(civ.CMD_RIT, sub, key=("rit-read", sub))
+        if t % 20 == 11:
+            for rx in (MAIN, SUB):
+                for name in RX_FUNCS:
+                    if name != "WIDTH":
+                        self.read_rx(rx, name)
+        self.sched.pump()   # also expires a timed-out command
+
+    # ------------------------------------------------------------ receiving
+    # ------------------------------------------------------------ diagnostics
+    def start_capture(self, path: str, seconds: float = 10.0) -> None:
+        """Record every CI-V frame received (hex, timestamped) for diagnosis."""
+        self.stop_capture()
+        self.capture_file = open(path, "w", encoding="utf-8")
+        self.capture_file.write(f"# icomctl CI-V capture, radio address {self.radio_addr:02X}h, "
+                                f"transport {self.transport.name if self.transport else '-'}\n")
+        self.capture_until = time.monotonic() + seconds
+        self._capture_t0 = time.monotonic()
+        self._capture_scope0 = dict(self.scope_stats)
+        QTimer.singleShot(int(seconds * 1000) + 50, self.stop_capture)
+
+    def stop_capture(self) -> None:
+        f = self.capture_file
+        if not f:
+            return
+        self.capture_file = None
+        scope = {k: v - self._capture_scope0.get(k, 0) for k, v in self.scope_stats.items()}
+        f.write(f"# scope sweeps during capture: {scope}\n")
+        f.write(f"# scope lengths (points): {self._scope_len}\n")
+        stats = getattr(self.transport, "stats", None)
+        if stats:
+            f.write(f"# network packet stats (whole session): {stats}\n")
+        f.close()
+        self.log.emit("Capture saved")
+        self.captureFinished.emit(f.name)
+
+    def _on_bytes(self, data: bytes) -> None:
+        if self.capture_file:
+            self.capture_file.write(f"{time.monotonic() - self._capture_t0:8.3f} RAW {data.hex(' ')}\n")
+        for f in self.parser.feed(data):
+            if f.src == self.ctrl_addr:      # our own echo
+                continue
+            if f.cmd == civ.CMD_READ_ID and len(f.body) >= 2 and f.body[0] == 0x00:
+                if f.src != self.radio_addr:
+                    self.log.emit(f"Radio reports CI-V address {f.src:02X}h (was set to "
+                                  f"{self.radio_addr:02X}h) - using {f.src:02X}h")
+                    self.radio_addr = f.src
+                    self._start_scope()
+                self.addressDetected.emit(f.src)
+                continue
+            if f.src != self.radio_addr:
+                continue
+            c = self.sched.in_flight
+            if not self.sched.on_frame(f):
+                continue          # stale poll reply superseded by a newer user change
+            if (c is not None and c.cmd == civ.CMD_RX and f.cmd != civ.CMD_RX
+                    and self.sched.in_flight is None and c.is_read):
+                # reply to a 29-addressed read came back without the wrapper: restore it
+                f = civ.Frame(f.dst, f.src, civ.CMD_RX, bytes([c.payload[0], f.cmd]) + f.body)
+            try:
+                self._dispatch(f)
+            except (IndexError, KeyError, ValueError) as e:
+                self.log.emit(f"Bad frame {f}: {e}")
+        self.sched.pump()
+
+    def _dispatch(self, f: civ.Frame) -> None:
+        b = f.body
+        # 00/01 transceive broadcasts and 03/04 refer to the currently selected receiver
+        if f.cmd in (civ.CMD_TRX_FREQ, civ.CMD_READ_FREQ) and len(b) >= 5:
+            self._update_freq(self.selected, civ.bcd_to_freq(b[:5]))
+        elif f.cmd in (civ.CMD_TRX_MODE, civ.CMD_READ_MODE) and b:
+            self._update_mode(self.selected, b[0], b[1] if len(b) > 1 else self.filter[self.selected])
+        elif f.cmd == civ.CMD_SEL_FREQ and len(b) >= 6:
+            self._update_freq(b[0], civ.bcd_to_freq(b[1:6]))
+        elif f.cmd == civ.CMD_SEL_MODE and len(b) >= 4:
+            self._update_mode(b[0], b[1], b[3], bool(b[2]))
+        elif f.cmd == civ.CMD_RX and len(b) >= 3:
+            self._rx_reply(b[0], b[1], b[2:])
+        elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == b"\x01\x29":
+            self.dataOffModChanged.emit(b[3])
+        elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == b"\x01\x30":
+            self.dataModChanged.emit(b[3])
+        elif f.cmd == civ.CMD_VFO and len(b) >= 2:
+            if b[0] == 0xD2 and b[1] in (MAIN, SUB) and b[1] != self.selected:
+                self.selected = b[1]
+                log.info("radio reports %s selected", "SUB" if b[1] else "MAIN")
+                self.selectedChanged.emit(b[1])
+            elif b[0] == 0xC2 and bool(b[1]) != self.sub_rx:
+                self.sub_rx = bool(b[1])
+                self.subRxChanged.emit(self.sub_rx)
+        elif f.cmd == civ.CMD_RIT and len(b) >= 2:
+            if b[0] == 0x00 and len(b) >= 4:
+                hz = civ.bcd_to_freq(b[1:3])
+                self.ritChanged.emit("OFFSET", -hz if b[3] == 0x01 else hz)
+            elif b[0] == 0x01:
+                self.ritChanged.emit("RIT", b[1])
+            elif b[0] == 0x02:
+                self.ritChanged.emit("DTX", b[1])
+        elif f.cmd == civ.CMD_SCOPE and len(b) >= 3 and b[0] in (
+                civ.SCOPE_MODE, civ.SCOPE_SPAN, civ.SCOPE_REF, civ.SCOPE_SPEED, civ.SCOPE_HOLD):
+            rx, d = b[1], b[2:]
+            if b[0] == civ.SCOPE_MODE:
+                self.scopeSettingChanged.emit(rx, "mode", d[0])
+            elif b[0] == civ.SCOPE_SPAN and len(d) >= 5:
+                self.scopeSettingChanged.emit(rx, "span", civ.bcd_to_freq(d[:5]))
+            elif b[0] == civ.SCOPE_REF and len(d) >= 3:
+                self.scopeSettingChanged.emit(rx, "ref", civ.scope_ref_db(d))
+            elif b[0] == civ.SCOPE_SPEED:
+                self.scopeSettingChanged.emit(rx, "speed", d[0])
+            elif b[0] == civ.SCOPE_HOLD:
+                self.scopeSettingChanged.emit(rx, "hold", bool(d[0]))
+        elif f.cmd == civ.CMD_METER and len(b) >= 3:
+            name = METER_NAMES.get(b[0])
+            if name == "S" and self.selected == SUB:
+                name = "S-SUB"            # plain 15 02 reads the selected receiver
+            if name:
+                self.meterChanged.emit(name, civ.bcd_be_to_int(b[1:3]))
+        elif f.cmd == civ.CMD_LEVEL and len(b) >= 3 and b[0] in LEVEL_NAMES:
+            self.levelChanged.emit(LEVEL_NAMES[b[0]], civ.bcd_be_to_int(b[1:3]))
+        elif (f.cmd, b[0] if b else None) in GLOBAL_BY_CODE and len(b) >= 2:
+            name = GLOBAL_BY_CODE[(f.cmd, b[0])]
+            value = _decode_value(GLOBAL_FUNCS[name][0], b[1:])
+            if value is not None:
+                self.func_values[name] = value
+                self.funcChanged.emit(name, value)
+        elif f.cmd == civ.CMD_TX and len(b) >= 2 and b[0] == 0x00:
+            on = bool(b[1])
+            if on != self.tx:
+                self.tx = on
+                self.txChanged.emit(on)
+        elif f.cmd == civ.CMD_SPLIT and b:
+            self.splitChanged.emit(bool(b[0]))
+        elif f.cmd == civ.CMD_SCOPE and b and b[0] == civ.SCOPE_WAVE:
+            self._scope_packet(b[1:])
+        elif f.cmd == civ.NG:
+            self.log.emit("Radio rejected a command (NG)")
+
+    def _update_freq(self, rx: int, hz: int) -> None:
+        if rx in (0, 1) and hz != self.freq[rx]:
+            self.freq[rx] = hz
+            self.freqChanged.emit(rx, hz)
+
+    def _update_mode(self, rx: int, code: int, filt: int, data: bool | None = None) -> None:
+        name = civ.MODES.get(code, f"?{code:02X}")
+        if rx not in (0, 1):
+            return
+        d = self.data[rx] if data is None else data
+        if (name, filt, d) != (self.mode[rx], self.filter[rx], self.data[rx]):
+            self.mode[rx], self.filter[rx], self.data[rx] = name, filt, d
+            self.modeChanged.emit(rx, name, filt, d)
+
+    def _rx_reply(self, rx: int, cmd: int, rest: bytes) -> None:
+        if rx not in (0, 1):
+            return
+        sub = rest[0] if rest else None
+        if cmd == civ.CMD_METER and sub == civ.MTR_S and len(rest) >= 3:
+            self.meterChanged.emit("S" if rx == MAIN else "S-SUB", civ.bcd_be_to_int(rest[1:3]))
+            return
+        name = RX_FUNC_BY_CODE.get((cmd, sub))
+        data = rest[1:]
+        if name is None:
+            name = RX_FUNC_BY_CODE.get((cmd, None))   # no sub-command (attenuator)
+            data = rest
+        if name is None:
+            return
+        value = _decode_value(RX_FUNCS[name][0], data)
+        if value is None:
+            return
+        self.rx_funcs[rx][name] = value
+        self.rxFuncChanged.emit(rx, name, value)
+        if name == "WIDTH":
+            hz = civ.filter_width_hz(self.mode[rx], value)
+            if hz and hz != self.width[rx]:
+                self.width[rx] = hz
+                self.filterWidthChanged.emit(rx, hz)
+
+    def _scope_packet(self, b: bytes) -> None:
+        """27 00 <rx> <seq> <seqmax> ...
+        seq 1 header: <mode> <freq1 5B> <freq2 5B> <out-of-range> [data if seqmax==1]
+        mode 0 (center): freq1 = center, freq2 = half span; otherwise low/high edges."""
+        rx = b[0]
+        seq = civ.bcd_be_to_int(b[1:2])
+        seqmax = civ.bcd_be_to_int(b[2:3])
+        data = b[3:]
+        if seq == 1:
+            mode = data[0]
+            f1 = civ.bcd_to_freq(data[1:6])
+            f2 = civ.bcd_to_freq(data[6:11])
+            lo, hi = (f1 - f2, f1 + f2) if mode == 0 else (f1, f2)
+            self._scope_buf[rx] = {"lo": lo, "hi": hi, "center": mode == 0, "max": seqmax, "next": 2,
+                                   "parts": [data[12:]] if seqmax == 1 else []}
+            if seqmax == 1:
+                self._emit_scope(rx)
+            return
+        buf = self._scope_buf.get(rx)
+        if buf is None:
+            return
+        if seq != buf["next"] or seqmax != buf["max"]:
+            # a packet went missing or arrived out of order: drop the whole sweep
+            self._scope_buf.pop(rx, None)
+            self.scope_stats["dropped"] += 1
+            return
+        buf["next"] += 1
+        buf["parts"].append(data)
+        if seq == seqmax:
+            self._emit_scope(rx)
+
+    def _emit_scope(self, rx: int) -> None:
+        buf = self._scope_buf.pop(rx, None)
+        if not buf:
+            return
+        arr = np.frombuffer(b"".join(buf["parts"]), dtype=np.uint8)
+        if not arr.size:
+            return
+        if arr.max() > civ.SCOPE_MAX_AMPLITUDE:
+            # IC-7760 amplitudes are 0-200; anything above means the frame was misparsed
+            self.scope_stats["bad"] += 1
+            return
+        if self._scope_len.get(rx) not in (None, arr.size):
+            self.scope_stats["resized"] += 1
+        self._scope_len[rx] = arr.size
+        self.scope_stats["ok"] += 1
+        self.scope_center[rx] = buf["center"]
+        self.scopeFrame.emit(rx, buf["lo"], buf["hi"], arr)

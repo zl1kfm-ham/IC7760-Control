@@ -1,0 +1,6 @@
+PySide6>=6.8
+pyserial>=3.5
+numpy>=1.26
+keyring>=25          # saved radio password in the OS credential store
+sounddevice>=0.5     # PC audio in/out (PortAudio)
+pytest>=8

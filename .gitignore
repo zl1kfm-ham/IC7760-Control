@@ -1,0 +1,14 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# PyInstaller / Inno Setup output (publish the installer as a GitHub Release instead)
+build/
+dist/
+
+# local logs, captures, editor files
+*.log
+.vscode/
+.idea/
