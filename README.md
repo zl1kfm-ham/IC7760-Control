@@ -30,10 +30,30 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 
 - `dist\IC7760 Control\IC7760 Control.exe`: the standalone program. It runs without Python installed, and you can copy the whole folder anywhere.
 - `dist\installer\IC7760-Control-Setup-<version>.exe`: the installer, built only if
-  Inno Setup 6 is installed (`winget install JRSoftware.InnoSetup`). It adds Start Menu shortcuts (normal and simulator), an optional desktop shortcut and an uninstaller, and installs per-user without an admin prompt.
+  Inno Setup 6 is installed (`winget install JRSoftware.InnoSetup`). It adds Start Menu shortcuts (normal and demo), an optional desktop shortcut and an uninstaller, and installs per-user without an admin prompt.
 
 Settings are stored per user by Qt. Captures go to `Documents\IC7760 Control\captures`.
-macOS and Linux can be packaged the same way with PyInstaller (a `.app` bundle or an AppImage), but this isn't scripted yet.
+
+## macOS and Linux
+
+Ready-made downloads are on the [Releases](../../releases) page. GitHub builds them automatically for every release (`.github/workflows/build.yml`).
+
+**macOS** (Apple Silicon, macOS 11 or later): open `IC7760-Control-<version>-macOS-arm64.dmg` and drag
+*IC7760 Control* into Applications. The app isn't signed with an Apple Developer ID, so the first
+time you open it macOS says it can't verify the developer. To allow it, go to **System Settings → Privacy &
+Security** and click **Open Anyway**. When asked, allow **Local Network** (needed to reach the radio) and,
+if you transmit with the PC microphone, **Microphone**. If *Find radio* doesn't find the radio, type its IP address instead.
+
+**Linux** (x86-64, Ubuntu 22.04 or newer and similar distributions): make the AppImage executable and run it:
+```bash
+chmod +x IC7760-Control-<version>-Linux-x86_64.AppImage
+./IC7760-Control-<version>-Linux-x86_64.AppImage
+```
+The `.tar.gz` contains the same program as a plain folder. For the USB cable to the radio, add yourself to the
+`dialout` group (`sudo usermod -aG dialout $USER`, then log out and back in). Saving the radio password
+needs a keyring service such as GNOME Keyring or KWallet; without one, the program asks for the password each time.
+
+To build on a Mac or a Linux PC yourself, run `bash packaging/build_unix.sh` (see the comments at the top of the script for the packages Linux needs).
 
 ## Audio (v0.5)
 
@@ -137,7 +157,7 @@ Audio streaming (port 50003) is not built yet.
 4. Transmit functions: keyer and CW memories, VOX, compression, monitor, ATU tune, and TX bandwidth.
 5. Memory channels, the band stacking register, and a frequency/memory editor.
 6. LAN audio streaming (UDP 50003) for remote receive and transmit audio.
-7. Packaging scripts for macOS (.app) and Linux (AppImage). Windows packaging is done.
+7. Packaging is done for Windows (installer), macOS (.dmg) and Linux (AppImage). The macOS and Linux builds still need testing on real machines.
 
 ## Layout
 

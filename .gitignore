@@ -1,5 +1,6 @@
 # Python environment and caches
 .venv/
+.venv-build/
 __pycache__/
 *.pyc
 .pytest_cache/

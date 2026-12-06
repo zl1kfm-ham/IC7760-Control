@@ -229,7 +229,7 @@ class _RxText(QPlainTextEdit):
         super().__init__()
         self.setReadOnly(True)
         self.setMaximumBlockCount(2000)
-        self.setStyleSheet("QPlainTextEdit { font-family: Consolas, 'Courier New', monospace; font-size: 11pt; }")
+        self.setStyleSheet("QPlainTextEdit { font-family: Consolas, Menlo, 'DejaVu Sans Mono', 'Courier New', monospace; font-size: 11pt; }")
         self._rx = QTextCharFormat()
         self._tx = QTextCharFormat()
         self._tx.setForeground(QBrush(QColor("#ffa040")))
@@ -561,7 +561,7 @@ class FtPanel(QWidget):
         self.on.setChecked(s.value("ft/on", True) in (True, "true"))
         self.on.toggled.connect(self._apply_enabled)
         self.clock_lbl = QLabel("--:--:--")
-        self.clock_lbl.setStyleSheet("font-family: Consolas, monospace; font-size: 12pt;")
+        self.clock_lbl.setStyleSheet("font-family: Consolas, Menlo, 'DejaVu Sans Mono', monospace; font-size: 12pt;")
         self.sync_lbl = QLabel("")
         sync = QPushButton("Sync clock")
         sync.setToolTip("Ask the time server (Radio > Station details) how far the PC clock is off "
@@ -592,7 +592,7 @@ class FtPanel(QWidget):
         for i in range(4):
             hh.setSectionResizeMode(i, QHeaderView.ResizeToContents)
         hh.setSectionResizeMode(4, QHeaderView.Stretch)
-        self.table.setStyleSheet("QTableWidget { font-family: Consolas, 'Courier New', monospace; }")
+        self.table.setStyleSheet("QTableWidget { font-family: Consolas, Menlo, 'DejaVu Sans Mono', 'Courier New', monospace; }")
         self.table.cellDoubleClicked.connect(self._row_clicked)
         self.table.setToolTip("Double-click a CQ or a station's message to answer it")
         clr.clicked.connect(lambda: (self.table.setRowCount(0)))

@@ -1,0 +1,71 @@
+# Builds IC7760 Control for Windows, macOS and Linux on GitHub's machines.
+# - Publishing a release: the downloads are attached to that release.
+# - Actions tab > "Build" > "Run workflow": a test build; files appear under that run's Artifacts.
+name: Build
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # to attach files to the release
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+          - os: macos-latest      # Apple Silicon (M1 and later)
+            name: macOS
+          - os: ubuntu-22.04      # older Ubuntu = runs on more Linux versions
+            name: Linux
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Tests
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y libportaudio2 libxcb-cursor0 libxkbcommon-x11-0 libegl1 \
+              libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxcb-render-util0 libxcb-image0 fuse3
+          fi
+          python -m pip install -r requirements.txt
+          QT_QPA_PLATFORM=offscreen python -m pytest -q tests
+
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+          New-Item -ItemType Directory -Force dist\release | Out-Null
+          Copy-Item dist\installer\*.exe dist\release\
+
+      - name: Build (macOS / Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: PYTHON=python bash packaging/build_unix.sh
+
+      - name: Keep files from this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: IC7760-Control-${{ matrix.name }}
+          path: dist/release/*
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/release/* --clobber

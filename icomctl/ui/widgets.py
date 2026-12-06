@@ -21,7 +21,9 @@ def _alpha(c: QColor, a: int) -> QColor:
 
 
 def mono_font(px: int, bold: bool = False) -> QFont:
-    f = QFont("Consolas")
+    f = QFont()
+    # Windows, macOS, Linux monospace faces in turn; the style hint covers anything else
+    f.setFamilies(["Consolas", "Menlo", "SF Mono", "DejaVu Sans Mono", "Liberation Mono"])
     f.setStyleHint(QFont.Monospace)
     f.setPixelSize(px)
     f.setBold(bold)

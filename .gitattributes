@@ -1,0 +1,3 @@
+# shell scripts must keep Unix line endings or bash on macOS/Linux refuses them
+*.sh text eol=lf
+*.spec text eol=lf
