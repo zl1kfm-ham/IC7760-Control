@@ -25,6 +25,7 @@ jobs:
             name: Linux
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.name }}
+    timeout-minutes: 45     # a stuck build fails fast instead of running 6 hours
     steps:
       - uses: actions/checkout@v4
 
