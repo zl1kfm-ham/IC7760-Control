@@ -1,7 +1,34 @@
 # IC-7760 Control (icomctl)
 
-Cross-platform (Windows / Linux / macOS) control software for the Icom IC-7760,
+Cross-platform (Windows / Linux / macOS) control software for the Icom IC-7760 and IC-9700,
 written in Python with Qt (PySide6).
+
+## Two radios: IC-7760 and IC-9700 (v0.9)
+
+Each window controls one radio. To run both radios at once, open a second window. Each window
+keeps its own settings, layout, band memory and connection.
+
+- **Start menu:** *IC7760 Control* opens the IC-7760, and *IC-9700 Control* opens the IC-9700. Each also
+  has a demo shortcut.
+- **Radio > Open another radio window:** opens the other radio (or its demo) in a new window.
+- **Radio > This window's radio:** switches this window to the other model.
+- **Command line:** `--radio IC-9700` or `--radio IC-7760` (add `--demo` for no radio). Without
+  `--radio`, the program opens the radio used last.
+- If the radio that answers is not the one the window is set up for (for example, an IC-9700 on an
+  IC-7760 window), the program offers to open the right window.
+
+How the IC-9700 differs from the IC-7760. These details come from wfview's IC-9700 model file and are not yet checked on a real radio:
+- Bands are 2 m, 70 cm and 23 cm, and DV and DD modes are added. Power is shown as 100 / 75 / 10 W per band.
+- **The receive controls (AF, RF, SQL, NB, NR, preamp, ATT, width and so on) work on the selected band only.** The IC-9700 has no
+  per-receiver commands, so the other receiver's controls are greyed out until you click its frequency display.
+- **One scope.** It shows the selected band, and the other scope panel says so.
+- SUB is always on, so there's no SUB RX switch. There is also no ΔTX and no ATU, and RIT goes up to ±999 Hz.
+- PC mic / PC audio uses the IC-9700's own DATA OFF MOD and DATA MOD menu items.
+- CI-V address A2 (the IC-7760 is B2). The CAT ports for WSJT-X etc. default to 4534 (MAIN) and 4535 (SUB), so they don't clash with
+  the IC-7760 window on 4532/4533.
+
+A copy of the last IC-7760-only version (0.8.5) is kept on the `ic7760-only-0.8.5` branch and in
+release v0.8.5.
 
 ## Licence
 

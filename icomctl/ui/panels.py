@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDoubleSpinBox, QGridLayout, QHBoxLayout,
                                QLabel, QPushButton, QSlider, QVBoxLayout, QWidget)
 
-from .. import bandplan, civ
+from .. import bandplan, civ, models
 from ..radio import RadioController
 from .flow import FlowLayout
 from .widgets import AVERAGING, COLORMAPS, SpectrumWaterfall
@@ -72,7 +72,7 @@ class ScopePanel(QWidget):
         self.settings = QSettings()
         self.view = SpectrumWaterfall(title, color)
 
-        self.mode = _combo(civ.SCOPE_MODES)
+        self.mode = _combo(models.current().scope_modes)
         self.mode.setToolTip("Center: follows the dial. Fixed: fixed band edges. Scroll-C: scrolls at the edges.")
         self.span = QComboBox()
         for s in civ.SCOPE_SPANS_HZ:
@@ -110,7 +110,7 @@ class ScopePanel(QWidget):
         self.avg.setCurrentText(self.settings.value(k + "avg", "Low"))
         self.colors.setCurrentText(self.settings.value(k + "colors", "Classic"))
         self.floor.setValue(int(self.settings.value(k + "floor", 0)))
-        self.range.setValue(int(self.settings.value(k + "range", 200)))
+        self.range.setValue(int(self.settings.value(k + "range", models.current().scope_amp_max)))
         for w in (self.avg, self.colors):
             w.currentIndexChanged.connect(self._apply_display)
         for w in (self.floor, self.range):
@@ -165,7 +165,6 @@ class ScopePanel(QWidget):
 
 
 # ===================================================================== VFO + own mode buttons
-VFO_MODES = ["LSB", "USB", "CW", "CW-R", "RTTY", "AM", "FM"]
 _MODEBAR_STYLE = """
 QPushButton { padding: 2px 6px; font-size: 11px; min-height: 18px; }
 """
@@ -183,12 +182,13 @@ class BandBar(QWidget):
                           vspacing=3 if compact else 6)
         self.buttons: dict[str, QPushButton] = {}
         group = QButtonGroup(self)
-        for name in bandplan.BAND_NAMES:
+        for name in bandplan.band_names():
             b = QPushButton(name)
             b.setCheckable(True)
             if not compact:
-                b.setFixedWidth(44)
-            b.setToolTip(f"{name} m{tip_suffix} - returns to the last frequency used on that band")
+                b.setMinimumWidth(44)            # "70cm" / "23cm" need a little more
+            label = name if name.endswith("m") else f"{name} m"      # "20 m", "2m", "70cm"
+            b.setToolTip(f"{label}{tip_suffix} - returns to the last frequency used on that band")
             b.clicked.connect(lambda _=False, n=name: self.bandClicked.emit(n))
             group.addButton(b)
             flow.addWidget(b)
@@ -230,7 +230,7 @@ class VfoPanel(QWidget):
         flow = FlowLayout(self.bar, margin=2, hspacing=3, vspacing=3)
         self.mode_btns: dict[str, QPushButton] = {}
         group = QButtonGroup(self)
-        for m in VFO_MODES:
+        for m in models.current().modes:
             b = QPushButton(m); b.setCheckable(True)
             b.setToolTip(f"{m} on {'SUB' if rx else 'MAIN'}")
             b.clicked.connect(lambda _=False, m=m: radio.set_mode(rx, m))
@@ -304,8 +304,8 @@ class ReceiverStrip(QWidget):
         add_slider("RF", "RF")
         add_slider("SQL", "SQL")
         add_combo("AGC", {1: "Fast", 2: "Mid", 3: "Slow"}, "AGC")
-        add_combo("PREAMP", {0: "Off", 1: "P.AMP 1", 2: "P.AMP 2"}, "Preamp")
-        add_combo("ATT", {0: "Off", 6: "6 dB", 12: "12 dB", 18: "18 dB"}, "ATT")
+        add_combo("PREAMP", models.current().preamp, "Preamp")
+        add_combo("ATT", models.current().att, "ATT")
         self.width = _slider(0, 40, 110, "IF filter width")
         self.width_lbl = QLabel("—")
         self.width_lbl.setMinimumWidth(56)

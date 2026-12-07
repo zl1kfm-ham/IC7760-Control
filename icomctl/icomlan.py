@@ -426,7 +426,8 @@ class IcomLanTransport(Transport):
         self._inner(pkt, 0x80, 0x03)
         pkt[26:32] = self._auth_id
         pkt[32:48] = cap_id
-        name = (self.radio_name or "IC-7760").encode()[:15]
+        from . import models
+        name = (self.radio_name or models.current().key).encode()[:15]
         pkt[64:64 + len(name)] = name
         pkt[96:112] = passcode(self.username)
         # rx enable, tx enable, rx codec, tx codec: 0x04 = LPCM 16-bit mono

@@ -293,10 +293,19 @@ METER_SPECS = [
 METER_TITLES = {"S": "Main - S", "S-SUB": "Sub - S"}
 
 
+def _po_spec() -> tuple:
+    """Power meter for the radio model: 200 W scale (IC-7760) or 100 W (IC-9700)."""
+    from .. import models
+    cal = list(models.current().po_meter)
+    top = max(w for r, w in cal if r <= 213)
+    ticks = [(0, "0")] + [(r, f"{w:g}") for r, w in cal if w in (top / 2, top)]
+    return ("Po", ticks, lambda r: f"{_interp(r, cal):.0f} W", 255)
+
+
 def make_meters(kind: str = "bars") -> dict:
     """All meters, including one S-meter per receiver ('S' = MAIN, 'S-SUB' = SUB)."""
     cls = DialMeter if kind == "dials" else MeterBar
-    specs = list(METER_SPECS)
+    specs = [_po_spec() if s[0] == "Po" else s for s in METER_SPECS]
     specs.insert(1, ("S-SUB",) + tuple(METER_SPECS[0][1:]))
     meters = {}
     for name, ticks, fmt, red in specs:
@@ -542,8 +551,10 @@ class SpectrumWaterfall(QWidget):
         self.trace: np.ndarray | None = None
         self.avg: np.ndarray | None = None
         self.wf: np.ndarray | None = None
-        self.ref = 200      # amplitude shown as full scale (IC-7760 sends 0-200)
+        from .. import models
+        self.ref = models.current().scope_amp_max   # full scale: IC-7760 sends 0-200, IC-9700 0-160
         self.floor = 0      # amplitude shown as black / bottom of the trace
+        self.idle_text = ""   # shown while there is no sweep (see clear())
         self.lut = COLORMAPS["Classic"]
         self.smoothing = AVERAGING["Low"]   # spectrum trace averaging (waterfall stays raw)
         self.tune_step = 100
@@ -558,6 +569,12 @@ class SpectrumWaterfall(QWidget):
 
     def set_rx_freq(self, hz: int) -> None:
         self.rx_freq = hz; self.update()
+
+    def clear(self, text: str = "") -> None:
+        """Forget the sweep and show a message instead (e.g. a radio with one scope)."""
+        self.avg = self.wf = self.trace = None
+        self.idle_text = text
+        self.update()
 
     def set_passband(self, lo_off: int, hi_off: int) -> None:
         """Receive passband relative to the dial frequency, in Hz (e.g. USB 2.4k: 100..2500)."""
@@ -601,6 +618,12 @@ class SpectrumWaterfall(QWidget):
             p.setClipRect(0, 0, w, sh)
             bg.paint_window_aligned(p, self, ACCENT)
             p.restore()
+        if self.avg is None and self.idle_text:
+            p.setPen(TEXT_DIM)
+            p.setFont(mono_font(11))
+            p.drawText(QRectF(self.rect()).adjusted(20, 0, -20, 0), Qt.AlignCenter | Qt.TextWordWrap,
+                       self.idle_text)
+            return
 
         # grid + frequency axis, laid out like the radio's own scope
         p.setFont(mono_font(10))

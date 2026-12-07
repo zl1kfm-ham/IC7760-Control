@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# IC7760 Control - Copyright (C) 2026 the IC7760 Control contributors
+"""IC-9700 support: the radio controller against the simulator acting as an IC-9700."""
+import pytest
+from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+
+from icomctl import bandplan, catserver, civ, models
+from icomctl.radio import MAIN, SUB, RadioController
+from icomctl.simulator import SimulatorTransport
+
+app = QCoreApplication.instance() or QCoreApplication([])
+
+
+def _spin(ms):
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+@pytest.fixture
+def ic9700():
+    models.set_current(models.IC9700)
+    rc = RadioController()
+    sim = SimulatorTransport()
+    frames = []
+    rc.scopeFrame.connect(lambda rx, lo, hi, arr: frames.append((rx, lo, hi, arr)))
+    rc.connect_radio(sim, sim.addr)
+    _spin(300)
+    yield rc, sim, frames
+    rc.disconnect_radio()
+    models.set_current(models.IC7760)
+
+
+def _refused(rc, first_bytes: bytes) -> bool:
+    """Did the radio NG / ignore a command starting with these bytes (cmd + sub)?"""
+    return any(sig.startswith(first_bytes) for sig in rc._problem_counts)
+
+
+def test_model_lookup_and_command_line():
+    assert models.find("9700") is models.IC9700 and models.find("ic-7760") is models.IC7760
+    assert models.from_argv(["prog", "--radio", "IC-9700"]) is models.IC9700
+    assert models.from_argv(["prog", "--radio=9700", "--demo"]) is models.IC9700
+    assert models.from_argv(["prog"]) is None
+    prog, args = models.launch_command(models.IC9700, demo=True)
+    assert args[-3:] == ["--radio", "IC-9700", "--demo"]
+    assert models.IC7760.app_name == "IC-7760 Control"      # existing settings keep their name
+    assert models.BY_ADDR[0xA2] is models.IC9700
+
+
+def test_9700_frequency_limits_and_power():
+    m = models.IC9700
+    assert m.clamp_freq(14_074_000) == 144_000_000           # HF -> nearest 9700 band edge
+    assert m.clamp_freq(200_000_000) == 148_000_000
+    assert m.clamp_freq(300_000_000) == 420_000_000
+    assert m.clamp_freq(435_000_000) == 435_000_000
+    assert (m.max_watts(144_200_000), m.max_watts(432_100_000), m.max_watts(1_296_200_000)) == (100, 75, 10)
+    assert models.IC7760.clamp_freq(14_074_000) == 14_074_000
+
+
+def test_9700_bands_and_cat_ranges():
+    models.set_current(models.IC9700)
+    try:
+        assert bandplan.band_names() == ("2m", "70cm", "23cm")
+        assert bandplan.band_of(144_300_000) == "2m" and bandplan.band_of(14_074_000) is None
+        ds = catserver.dump_state()
+        assert "144000000.000000 148000000.000000" in ds and "1240000000.000000" in ds
+    finally:
+        models.set_current(models.IC7760)
+
+
+def test_9700_detected_and_tunes_both_bands(ic9700):
+    rc, sim, _ = ic9700
+    assert rc.detected_model is models.IC9700
+    rc.set_freq(MAIN, 144_174_000)
+    rc.set_freq(SUB, 432_100_000)
+    rc.set_mode(SUB, "FM")
+    _spin(300)
+    assert sim.freq == [144_174_000, 432_100_000]
+    assert sim.mode[SUB] == civ.MODE_CODES["FM"]
+
+
+def test_9700_receive_controls_reach_selected_band_only(ic9700):
+    rc, sim, _ = ic9700
+    sub_before = dict(sim.rxf[SUB])
+    rc.set_rx(MAIN, "AF", 50)
+    rc.set_rx(MAIN, "ATT", 10)
+    rc.set_rx(SUB, "AF", 200)                 # SUB not selected: nothing is sent
+    _spin(300)
+    assert sim.rxf[MAIN][(civ.CMD_LEVEL, civ.LVL_AF)] == civ.int_to_bcd_be(50)
+    assert sim.rxf[MAIN][(civ.CMD_ATT, None)] == b"\x10"
+    assert sim.rxf[SUB] == sub_before
+    # select SUB: now SUB's controls work, and the poll reads them back for SUB
+    rc.select_receiver(SUB)
+    rc.set_rx(SUB, "AF", 200)
+    _spin(1600)
+    assert sim.rxf[SUB][(civ.CMD_LEVEL, civ.LVL_AF)] == civ.int_to_bcd_be(200)
+    assert rc.rx_funcs[SUB].get("AF") == 200
+    assert not rc.can_set_rx(MAIN) and rc.can_set_rx(SUB)
+
+
+def test_9700_never_sends_commands_it_lacks(ic9700):
+    rc, sim, _ = ic9700
+    rc.set_sub_rx(False)                      # no SUB off on the 9700: ignored, stays on
+    _spin(2500)                               # let every poll group run
+    assert rc.sub_rx is True
+    for missing in (b"\x29", b"\x27\x13", b"\x07\xc2", b"\x07\xc0", b"\x21\x02", b"\x1c\x01"):
+        assert not _refused(rc, missing), missing.hex(" ")
+
+
+def test_9700_scope_single_and_follows_selected_band(ic9700):
+    rc, sim, frames = ic9700
+    _spin(400)
+    assert frames, "no scope sweeps"
+    rx, lo, hi, arr = frames[-1]
+    assert rx == MAIN and arr.size == 475 and arr.max() <= 160
+    assert lo < sim.freq[MAIN] < hi
+    rc.select_receiver(SUB)
+    _spin(500)
+    frames.clear()
+    _spin(400)
+    assert frames and all(f[0] == SUB for f in frames)
+    assert sim.scope_shows == SUB
+    assert frames[-1][1] < sim.freq[SUB] < frames[-1][2]
+
+
+def test_9700_transmit_audio_menu(ic9700):
+    rc, sim, _ = ic9700
+    seen = []
+    rc.dataOffModChanged.connect(seen.append)
+    rc.set_data_off_mod(models.IC9700.mod_values["LAN"])
+    rc.read_data_off_mod()
+    _spin(300)
+    assert sim.data_off_mod == 0x05 and seen[-1] == 0x05
+
+
+def test_7760_unchanged_dual_scope():
+    models.set_current(models.IC7760)
+    rc = RadioController()
+    sim = SimulatorTransport()
+    frames = []
+    rc.scopeFrame.connect(lambda rx, lo, hi, arr: frames.append(rx))
+    rc.connect_radio(sim, sim.addr)
+    _spin(600)
+    rc.disconnect_radio()
+    assert rc.detected_model is models.IC7760
+    assert sim.scope_dual and {MAIN, SUB} <= set(frames)

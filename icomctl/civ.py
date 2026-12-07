@@ -20,7 +20,7 @@ OK = 0xFB
 NG = 0xFA
 
 DEFAULT_CONTROLLER_ADDR = 0xE0
-DEFAULT_RADIO_ADDR = 0xB2  # confirmed on a real IC-7760 (model ID B2 at address B2)
+DEFAULT_RADIO_ADDR = 0xB2  # IC-7760 (confirmed on a real radio); per-model addresses are in models.py
 
 # IC-7760 model facts (from the AetherSDR model table, citing the IC-7760 CI-V
 # Reference Guide A7788-8EX-2, May 2025): 689 scope points, amplitudes 0-200,
@@ -101,6 +101,7 @@ SCOPE_SPEEDS = {0: "Fast", 1: "Mid", 2: "Slow"}
 MODES = {
     0x00: "LSB", 0x01: "USB", 0x02: "AM", 0x03: "CW", 0x04: "RTTY",
     0x05: "FM", 0x07: "CW-R", 0x08: "RTTY-R",
+    0x17: "DV", 0x22: "DD",          # D-STAR voice / data (IC-9700)
 }
 MODE_CODES = {v: k for k, v in MODES.items()}
 

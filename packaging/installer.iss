@@ -28,16 +28,21 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional shortcuts:"
+Name: "desktopicon"; Description: "Create a &desktop shortcut for the IC-7760"; GroupDescription: "Additional shortcuts:"
+Name: "desktopicon9700"; Description: "Create a desktop shortcut for the IC-&9700"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
 Source: "..\dist\{#AppName}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
-Name: "{group}\{#AppName} (demo - no radio)"; Filename: "{app}\{#AppExe}"; Parameters: "--demo"
+; one program, one window per radio: --radio picks which radio a window controls
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--radio IC-7760"
+Name: "{group}\IC-9700 Control"; Filename: "{app}\{#AppExe}"; Parameters: "--radio IC-9700"
+Name: "{group}\{#AppName} (demo - no radio)"; Filename: "{app}\{#AppExe}"; Parameters: "--radio IC-7760 --demo"
+Name: "{group}\IC-9700 Control (demo - no radio)"; Filename: "{app}\{#AppExe}"; Parameters: "--radio IC-9700 --demo"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Parameters: "--radio IC-7760"; Tasks: desktopicon
+Name: "{autodesktop}\IC-9700 Control"; Filename: "{app}\{#AppExe}"; Parameters: "--radio IC-9700"; Tasks: desktopicon9700
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent

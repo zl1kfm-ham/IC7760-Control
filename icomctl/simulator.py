@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # IC7760 Control - Copyright (C) 2026 the IC7760 Control contributors
-"""A fake IC-7760 that speaks CI-V, so the UI can be developed without the radio."""
+"""A fake IC-7760 or IC-9700 that speaks CI-V, so the UI can be developed without the radio.
+As the IC-9700 it refuses (NG) the commands that radio doesn't have: 29 per-receiver
+commands, 27 13 dual scope, 07 C0-C2 SUB on/off, 21 02 delta-TX and 1C 01 ATU."""
 from __future__ import annotations
 
 import math
@@ -8,18 +10,26 @@ import random
 import threading
 import time
 
-from . import civ
+from . import civ, models
 from .transports import Transport
+
+# receive functions the IC-9700 sets/reads without the 29 prefix (on the selected band)
+_RX_CODES = {(civ.CMD_LEVEL, s) for s in (civ.LVL_AF, civ.LVL_RF, civ.LVL_SQL, civ.LVL_NR, civ.LVL_NB,
+                                          civ.LVL_PBT_IN, civ.LVL_PBT_OUT, civ.LVL_NOTCH_POS)} | {
+            (civ.CMD_FUNC, s) for s in (civ.FN_PREAMP, civ.FN_AGC, civ.FN_NB, civ.FN_NR,
+                                        civ.FN_ANF, civ.FN_MNF)} | {(civ.CMD_EXT, civ.EXT_FILTER_WIDTH)}
 
 
 class SimulatorTransport(Transport):
     name = "simulator"
 
-    def __init__(self, radio_addr: int = civ.DEFAULT_RADIO_ADDR) -> None:
+    def __init__(self, radio_addr: int | None = None, model: models.RadioModel | None = None) -> None:
         super().__init__()
-        self.addr = radio_addr
+        self.model = model or models.current()
+        self.addr = radio_addr or self.model.civ_addr
         self.parser = civ.FrameParser()
-        self.freq = [14_074_000, 7_074_000]
+        self.freq = list(self.model.sim_freqs)
+        self.scope_shows = 0          # single-scope radios: which band the scope shows (27 12)
         self.mode = [0x01, 0x00]
         self.filt = [1, 1]
         self.selected = 0
@@ -41,7 +51,9 @@ class SimulatorTransport(Transport):
         self.tx_audio_samples = 0
         self.cw_sent: list[str] = []
         self._demo = None              # demo signals for the built-in decoders (see _make_audio)
-        self.sub_rx = False      # start with the SUB receiver off, like a radio in single watch
+        # IC-7760: start with the SUB receiver off, like a radio in single watch.
+        # IC-9700: MAIN and SUB bands are always on.
+        self.sub_rx = not self.model.sub_onoff
         self.scope_dual = False  # like the IC-7760: SUB sweeps only stream in dual-scope mode
         self.scope_cfg = [{civ.SCOPE_MODE: b"\x00", civ.SCOPE_HOLD: b"\x00", civ.SCOPE_SPEED: b"\x01",
                            civ.SCOPE_REF: civ.scope_ref_bytes(0.0), civ.SCOPE_EDGE: b"\x01"} for _ in range(2)]
@@ -80,9 +92,36 @@ class SimulatorTransport(Transport):
     def _ok(self) -> None:
         self._reply(civ.OK)
 
+    def _missing(self, f: civ.Frame) -> bool:
+        """Commands this model doesn't have."""
+        b, m = f.body, self.model
+        return ((f.cmd == civ.CMD_RX and not m.cmd29)
+                or (f.cmd == civ.CMD_SCOPE and b[:1] == bytes([civ.SCOPE_SINGLE_DUAL]) and not m.dual_scope)
+                or (f.cmd == civ.CMD_VFO and b[:1] and b[0] in (0xC0, 0xC1, 0xC2) and not m.sub_onoff)
+                or (f.cmd == civ.CMD_RIT and b[:1] == b"\x02" and not m.has_dtx)
+                or (f.cmd == civ.CMD_TX and b[:1] == b"\x01" and not m.has_atu))
+
     def _handle(self, f: civ.Frame) -> None:
         b = f.body
         s = self.selected
+        if self._missing(f):
+            return self._reply(civ.NG)
+        if not self.model.cmd29 and b and (
+                (f.cmd, b[0]) in _RX_CODES or f.cmd == civ.CMD_ATT):
+            # no 29 prefix: receive functions act on the selected band
+            with self._lock:
+                key = (f.cmd, None) if f.cmd == civ.CMD_ATT else (f.cmd, b[0])
+                data = b if f.cmd == civ.CMD_ATT else b[1:]
+                head = () if f.cmd == civ.CMD_ATT else (b[0],)
+                store = self.rxf[s]
+                if data:
+                    store[key] = bytes(data); self._ok()
+                else:
+                    self._reply(f.cmd, *head, store[key])
+            return
+        if not self.model.cmd29 and f.cmd == civ.CMD_ATT and not b:
+            with self._lock:
+                return self._reply(f.cmd, self.rxf[s][(civ.CMD_ATT, None)])
         with self._lock:
             if f.cmd == civ.CMD_READ_FREQ:
                 self._reply(f.cmd, civ.freq_to_bcd(self.freq[s]))
@@ -163,6 +202,8 @@ class SimulatorTransport(Transport):
                     self.scope_out = bool(b[1]); self._ok()
                 elif b[0] == civ.SCOPE_SINGLE_DUAL and len(b) > 1:
                     self.scope_dual = bool(b[1]); self._ok()
+                elif b[0] == civ.SCOPE_MAINSUB and len(b) > 1:
+                    self.scope_shows = b[1] & 1; self._ok()
                 elif b[0] == civ.SCOPE_SPAN and len(b) >= 7:
                     self.span[b[1]] = civ.bcd_to_freq(b[2:7]); self._ok()
                 elif b[0] == civ.SCOPE_SPAN and len(b) == 2:
@@ -177,16 +218,16 @@ class SimulatorTransport(Transport):
                     self._ok()
             elif f.cmd == civ.CMD_RX and len(b) >= 2:
                 self._handle_rx(b)
-            elif f.cmd == civ.CMD_EXT and b[:3] == b"\x05\x01\x29":     # DATA OFF MOD
+            elif f.cmd == civ.CMD_EXT and b[:3] == b"\x05" + self.model.menu_data_off_mod:  # DATA OFF MOD
                 if len(b) > 3:
                     self.data_off_mod = b[3]; self._ok()
                 else:
-                    self._reply(f.cmd, 0x05, 0x01, 0x29, self.data_off_mod)
-            elif f.cmd == civ.CMD_EXT and b[:3] == b"\x05\x01\x30":     # DATA MOD
+                    self._reply(f.cmd, 0x05, self.model.menu_data_off_mod, self.data_off_mod)
+            elif f.cmd == civ.CMD_EXT and b[:3] == b"\x05" + self.model.menu_data_mod:      # DATA MOD
                 if len(b) > 3:
                     self.data_mod = b[3]; self._ok()
                 else:
-                    self._reply(f.cmd, 0x05, 0x01, 0x30, self.data_mod)
+                    self._reply(f.cmd, 0x05, self.model.menu_data_mod, self.data_mod)
             elif f.cmd == civ.CMD_RIT and b:
                 if len(b) > 1:
                     self.rit[b[0]] = bytes(b[1:]); self._ok()
@@ -239,7 +280,9 @@ class SimulatorTransport(Transport):
             self._running = False
 
     def _scope_loop_inner(self) -> None:
-        npts, chunks = 689, 14  # roughly IC-7610/7760 sized: 1 header packet + 14 data packets
+        # IC-7760: 689 points in 1 header + 14 data packets; IC-9700: 475 points, 1 + 10
+        npts = self.model.scope_points
+        chunks = 14 if npts > 600 else 10
         while self._running:
             time.sleep(1 / 20)
             # receive audio by elapsed time, so it runs at a true 48 kHz like the radio
@@ -252,7 +295,11 @@ class SimulatorTransport(Transport):
                     self._make_audio(n, 48_000)
             if not (self.scope_on and self.scope_out):
                 continue
-            for rx in ((0, 1) if self.scope_dual else (0,)):
+            if self.model.dual_scope:
+                show = (0, 1) if self.scope_dual else (0,)
+            else:
+                show = (self.scope_shows,)       # one scope: the band chosen with 27 12
+            for rx in show:
                 with self._lock:
                     center, span = self.freq[rx], self.span[rx]
                     fixed = self.scope_cfg[rx][civ.SCOPE_MODE][0] == 1
@@ -358,5 +405,5 @@ class SimulatorTransport(Transport):
                 if d < width:
                     fade = 0.7 + 0.3 * math.sin(t * 2 + off)
                     v += strength * fade * 150 * (1 - d / width)
-            out.append(max(0, min(civ.SCOPE_MAX_AMPLITUDE, int(v))))
+            out.append(max(0, min(self.model.scope_amp_max, int(v * self.model.scope_amp_max / 200))))
         return out
