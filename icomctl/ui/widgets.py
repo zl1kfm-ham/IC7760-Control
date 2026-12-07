@@ -302,6 +302,22 @@ def _po_spec() -> tuple:
     return ("Po", ticks, lambda r: f"{_interp(r, cal):.0f} W", 255)
 
 
+def show_tx_power(meter, on: bool) -> None:
+    """Turn an S-meter into a TX power meter while transmitting, and back afterwards."""
+    if on and getattr(meter, "_rx_spec", None) is None:
+        meter._rx_spec = (meter.ticks, meter.fmt, meter.red_from, getattr(meter, "title", meter.name))
+        _n, meter.ticks, meter.fmt, meter.red_from = _po_spec()
+        meter.title = "TX power"
+        meter.tx_power = True
+    elif not on and getattr(meter, "_rx_spec", None) is not None:
+        meter.ticks, meter.fmt, meter.red_from, meter.title = meter._rx_spec
+        meter._rx_spec = None
+        meter.tx_power = False
+    else:
+        return
+    meter.set_raw(0)
+
+
 def make_meters(kind: str = "bars") -> dict:
     """All meters, including one S-meter per receiver ('S' = MAIN, 'S-SUB' = SUB)."""
     cls = DialMeter if kind == "dials" else MeterBar
@@ -355,7 +371,7 @@ class DialMeter(QWidget):
         p.setBrush(glass)
         p.drawRoundedRect(card, 8, 8)
         # title + value
-        is_s = self.name in ("S", "S-SUB")
+        is_s = self.name in ("S", "S-SUB") and not getattr(self, "tx_power", False)
         p.setFont(mono_font(12, True))
         p.setPen(SUB_ACCENT if self.name == "S-SUB" else ACCENT)
         p.drawText(QRectF(10, 6, w / 2, 16), Qt.AlignLeft | Qt.AlignVCenter, getattr(self, "title", self.name))

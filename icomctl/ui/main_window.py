@@ -33,7 +33,7 @@ from ..memories import MemoryStore
 from .panels import BandBar, DiagnosticsPanel, ReceiverStrip, ScopePanel, VfoPanel, _pair, _quiet
 from .. import bandplan, models
 from .panels_more import FunctionsPanel, MemoriesPanel
-from .widgets import ACCENT, SUB_ACCENT, FrequencyDisplay, StationClock, make_meters
+from .widgets import ACCENT, SUB_ACCENT, FrequencyDisplay, StationClock, make_meters, show_tx_power
 
 TUNE_STEPS = [10, 50, 100, 500, 1000, 5000]
 LAYOUT_VERSION = 9# bump when the default panel set changes, so old saved layouts are ignored
@@ -174,7 +174,7 @@ class MainWindow(QMainWindow):
         r.freqChanged.connect(self._on_freq)
         r.modeChanged.connect(self._on_mode)
         r.filterWidthChanged.connect(self._on_width)
-        r.meterChanged.connect(lambda n, v: self.meters[n].set_raw(v) if n in self.meters else None)
+        r.meterChanged.connect(self._on_meter)
         r.levelChanged.connect(self._on_level)
         r.scopeFrame.connect(lambda rx, lo, hi, a: self.scope[rx].push(lo, hi, a, r.scope_center.get(rx, False))
                              if rx in (0, 1) else None)
@@ -1142,10 +1142,23 @@ class MainWindow(QMainWindow):
         if name == "PWR":
             self.pwr_lbl.setText(f"{self.level_to_watts(value):.0f} W")
 
+    def _on_meter(self, name: str, raw: int) -> None:
+        m = self.meters.get(name)
+        if m is not None and not getattr(m, "tx_power", False):   # S reading left over from receive
+            m.set_raw(raw)
+        if name == "Po":
+            # the transmitting receiver's S-meter shows TX power while transmitting
+            s = self.meters.get("S" if self.active_rx == MAIN else "S-SUB")
+            if s is not None and getattr(s, "tx_power", False):
+                s.set_raw(raw)
+
     def _on_tx(self, on: bool) -> None:
         self.vfo[self.active_rx].set_tx(on)
         self.vfo[1 - self.active_rx].set_tx(False)
         _quiet(self.ptt, lambda: self.ptt.setChecked(on))
+        for rx, name in ((MAIN, "S"), (SUB, "S-SUB")):
+            if name in self.meters:
+                show_tx_power(self.meters[name], on and rx == self.active_rx)
 
     def _on_mode(self, rx: int, mode: str, filt: int, data: bool) -> None:
         if rx not in (0, 1):
