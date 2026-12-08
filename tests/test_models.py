@@ -176,6 +176,28 @@ def test_9700_transmit_audio_menu(ic9700):
     assert sim.data_off_mod == 0x05 and seen[-1] == 0x05
 
 
+def test_wrong_window_stops_without_changing_the_radio():
+    """An IC-7760 window connected to an IC-9700 (what happened on 2026-12-09) must stop
+    sending at once: its MAIN/SUB frequency and DATA OFF MOD menu mean other things there."""
+    models.set_current(models.IC9700)
+    sim = SimulatorTransport()                 # the radio: an IC-9700
+    models.set_current(models.IC7760)
+    rc = RadioController()                     # the window: set up for an IC-7760
+    seen = []
+    rc.addressDetected.connect(seen.append)
+    before = (list(sim.freq), sim.data_off_mod, list(sim.mode))
+    rc.connect_radio(sim, models.IC7760.civ_addr)
+    rc.set_freq(SUB, 7_074_000)
+    rc.set_data_off_mod(0x00)
+    _spin(800)
+    assert seen and rc.detected_model is models.IC9700 and rc.halted
+    rc.set_freq(SUB, 7_074_000)                # after detection: dropped
+    rc.set_data_off_mod(0x00)
+    _spin(800)
+    rc.disconnect_radio()
+    assert (list(sim.freq), sim.data_off_mod, list(sim.mode)) == before
+
+
 def test_7760_unchanged_dual_scope():
     models.set_current(models.IC7760)
     rc = RadioController()

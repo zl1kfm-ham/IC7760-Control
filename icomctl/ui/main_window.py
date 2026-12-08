@@ -846,13 +846,20 @@ class MainWindow(QMainWindow):
         if not found or found is self.model or getattr(self, "_model_warned", False):
             return
         self._model_warned = True
+        # the radio controller has already stopped sending: the two radios' commands differ
+        # (MAIN/SUB frequency, menu numbers), so this window must not drive that radio
+        self.radio.disconnect_radio(f"Wrong window: the radio is an {found.key}")
+        self.statusBar().showMessage(f"The radio is an {found.key}: this {self.model.key} window "
+                                     "has disconnected", 0)
         if QMessageBox.question(
                 self, "Different radio",
                 f"The radio that answered is an {found.key}, but this window is set up for the "
-                f"{self.model.key}.\n\nOpen an {found.key} window instead? (Its settings are kept "
-                f"separately; this window will disconnect.)") == QMessageBox.Yes:
-            self.radio.disconnect_radio()
+                f"{self.model.key}, so it has disconnected without changing anything on the radio."
+                f"\n\nOpen an {found.key} window and connect from there? (Use the "
+                f"\"{found.app_name}\" shortcut next time.)",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
             self.open_radio_window(found)
+        self._model_warned = False      # ask again on the next connect
 
     def _level_moved(self, name: str, v: int) -> None:
         if name == "PWR":

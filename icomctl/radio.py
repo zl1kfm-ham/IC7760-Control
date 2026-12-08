@@ -153,6 +153,7 @@ class RadioController(QObject):
         # or the selected band changes
         self._refused: dict[tuple, int] = {}
         self._radio_sel = MAIN
+        self.halted = False   # connected to a different model than this window's: send nothing
         self.log.connect(lambda m: log.info("%s", m))
 
         self._poll = QTimer(self)
@@ -177,6 +178,7 @@ class RadioController(QObject):
         self._rx_meter_fails = 0
         self._refused.clear()
         self._radio_sel = self.selected   # MAIN/SUB as the radio has it (vs. what we asked for)
+        self.halted = False
         if not self.model.sub_onoff:
             self.sub_rx = True             # IC-9700: MAIN and SUB bands are always both on
         transport.on_data = self._rx_bytes.emit
@@ -280,13 +282,13 @@ class RadioController(QObject):
 
     def send(self, cmd: int, *payload, key=None, prio: int = PRIO_SET) -> None:
         """Queue a set command (see scheduler.py for ordering/coalescing rules)."""
-        if not self.transport:
+        if not self.transport or self.halted:
             return
         self.sched.submit_set(cmd, *payload, key=key, prio=prio)
         self.sched.pump()
 
     def read(self, cmd: int, *payload, key=None, prio: int = PRIO_POLL) -> None:
-        if not self.transport or self._refused.get((cmd, payload), 0) >= 3:
+        if not self.transport or self.halted or self._refused.get((cmd, payload), 0) >= 3:
             return
         self.sched.submit_read(cmd, *payload, key=key, prio=prio)
 
@@ -553,8 +555,16 @@ class RadioController(QObject):
                 # the reply carries the model ID (B2 = IC-7760, A2 = IC-9700)
                 self.detected_model = models.BY_ADDR.get(f.body[1])
                 if self.detected_model and self.detected_model is not self.model:
-                    log.warning("connected radio reports model %s, this window is set up for %s",
-                                self.detected_model.key, self.model.key)
+                    log.warning("connected radio reports model %s, this window is set up for %s"
+                                " - sending nothing more to it", self.detected_model.key, self.model.key)
+                    # this window's commands mean different things on that radio (MAIN/SUB
+                    # frequency, menu numbers...): stop at once, before anything is changed
+                    self.halted = True
+                    self._poll.stop()
+                    self._pump_timer.stop()
+                    self.sched.clear()
+                    self.addressDetected.emit(f.src)
+                    return
                 if f.src != self.radio_addr:
                     self.log.emit(f"Radio reports CI-V address {f.src:02X}h (was set to "
                                   f"{self.radio_addr:02X}h) - using {f.src:02X}h")
