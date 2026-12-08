@@ -39,10 +39,7 @@ log = logging.getLogger("icomctl.audio")
 
 ROUTES = ("radio", "pc", "both")
 TX_SOURCES = ("radio", "pc")
-def _mod(name: str) -> int:
-    """MIC / USB / LAN value for the DATA (OFF) MOD menu items - differs per radio model."""
-    from . import models
-    return models.current().mod_values[name]
+MOD_MIC, MOD_USB, MOD_LAN = 0x00, 0x01, 0x09   # IC-7760 MOD input values
 
 
 def _sd():
@@ -248,7 +245,7 @@ class AudioEngine(QObject):
             self._dig_out = self._open_output(self.dig_out_name, self._dig_out_cb, "audio to digital apps")
         if self.dig_in_name and self._dig_in is None:
             self._dig_in = self._open_input(self.dig_in_name, self._dig_in_cb, "audio from digital apps")
-        self.radio.set_data_mod(_mod("USB" if self.mode == "usb" else "LAN"))
+        self.radio.set_data_mod(MOD_USB if self.mode == "usb" else MOD_LAN)
 
     def _remember_data_mod(self, value: int) -> None:
         if self._orig_data_mod is None:
@@ -396,11 +393,11 @@ class AudioEngine(QObject):
         if self.tx_source == "pc":
             if self._mic is None:
                 self._mic = self._open_input(self.in_name, self._mic_cb, "PC microphone")
-            self.radio.set_data_off_mod(_mod("USB" if self.mode == "usb" else "LAN"))
+            self.radio.set_data_off_mod(MOD_USB if self.mode == "usb" else MOD_LAN)
         else:
             self._close("_mic")
             self._mic_level.emit(0.0)
-            self.radio.set_data_off_mod(_mod("MIC"))
+            self.radio.set_data_off_mod(MOD_MIC)
 
     def _remember_mod(self, value: int) -> None:
         if self._orig_mod is None:        # first reading after connect = the user's own setting
@@ -422,7 +419,7 @@ class AudioEngine(QObject):
         if self.mode is None or self.digital_enabled or self._dm_forced:
             return
         self._dm_forced = True
-        self.radio.set_data_mod(_mod("USB" if self.mode == "usb" else "LAN"))
+        self.radio.set_data_mod(MOD_USB if self.mode == "usb" else MOD_LAN)
 
     def play_generated(self, wave: np.ndarray, done=None) -> bool:
         """Send generated audio (48 kHz) to the radio in real time. done() is called once

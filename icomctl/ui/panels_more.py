@@ -44,8 +44,6 @@ class FunctionsPanel(QWidget):
         box = QWidget(); h = QHBoxLayout(box); h.setContentsMargins(0, 0, 0, 0)
         h.addWidget(self.atu); h.addWidget(self.tune)
         flow.addWidget(box)
-        from .. import models
-        box.setVisible(models.current().has_atu)      # the IC-9700 has no antenna tuner
         self._tune_timer = QTimer(self)
         self._tune_timer.timeout.connect(lambda: radio.read_func("ATU", prio=2))
         self._tune_started = 0.0

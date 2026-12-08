@@ -10,7 +10,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDoubleSpinBox, QGridLayout, QHBoxLayout,
                                QLabel, QPushButton, QSlider, QVBoxLayout, QWidget)
 
-from .. import bandplan, civ, models
+from .. import bandplan, civ
 from ..radio import RadioController
 from .flow import FlowLayout
 from .widgets import AVERAGING, COLORMAPS, SpectrumWaterfall
@@ -69,11 +69,10 @@ class ScopePanel(QWidget):
     def __init__(self, rx: int, title: str, color: QColor, radio: RadioController) -> None:
         super().__init__()
         self.rx, self.radio = rx, radio
-        self._settings_rx = rx      # display settings stay with the panel, whichever band it shows
         self.settings = QSettings()
         self.view = SpectrumWaterfall(title, color)
 
-        self.mode = _combo(models.current().scope_modes)
+        self.mode = _combo(civ.SCOPE_MODES)
         self.mode.setToolTip("Center: follows the dial. Fixed: fixed band edges. Scroll-C: scrolls at the edges.")
         self.span = QComboBox()
         for s in civ.SCOPE_SPANS_HZ:
@@ -111,7 +110,7 @@ class ScopePanel(QWidget):
         self.avg.setCurrentText(self.settings.value(k + "avg", "Low"))
         self.colors.setCurrentText(self.settings.value(k + "colors", "Classic"))
         self.floor.setValue(int(self.settings.value(k + "floor", 0)))
-        self.range.setValue(int(self.settings.value(k + "range", models.current().scope_amp_max)))
+        self.range.setValue(int(self.settings.value(k + "range", 200)))
         for w in (self.avg, self.colors):
             w.currentIndexChanged.connect(self._apply_display)
         for w in (self.floor, self.range):
@@ -120,23 +119,13 @@ class ScopePanel(QWidget):
 
         # radio settings
         self.mode.currentIndexChanged.connect(self._mode_changed)
-        # self.rx, not rx: on a one-scope radio (IC-9700) the panel follows the selected band
-        self.span.currentIndexChanged.connect(lambda _i: radio.set_scope(self.rx, "span", self.span.currentData()))
-        self.edge.currentIndexChanged.connect(lambda _i: radio.set_scope(self.rx, "edge", self.edge.currentData()))
-        self.ref.valueChanged.connect(lambda v: radio.set_scope(self.rx, "ref", v))
-        self.speed.currentIndexChanged.connect(lambda _i: radio.set_scope(self.rx, "speed", self.speed.currentData()))
-        self.hold.toggled.connect(lambda on: radio.set_scope(self.rx, "hold", on))
+        self.span.currentIndexChanged.connect(lambda _i: radio.set_scope(rx, "span", self.span.currentData()))
+        self.edge.currentIndexChanged.connect(lambda _i: radio.set_scope(rx, "edge", self.edge.currentData()))
+        self.ref.valueChanged.connect(lambda v: radio.set_scope(rx, "ref", v))
+        self.speed.currentIndexChanged.connect(lambda _i: radio.set_scope(rx, "speed", self.speed.currentData()))
+        self.hold.toggled.connect(lambda on: radio.set_scope(rx, "hold", on))
         radio.scopeSettingChanged.connect(self._from_radio)
         self._update_mode_widgets()
-
-    def set_receiver(self, rx: int, title: str, color: QColor) -> None:
-        """One-scope radios: point this panel at the other band (its sweep starts afresh)."""
-        if rx == self.rx:
-            return
-        self.rx = rx
-        self.view.title, self.view.color = title, color
-        self.view.clear()
-        self.radio.read_scope_settings()   # that band's span, ref, speed... into the toolbar
 
     def _apply_display(self, *_a) -> None:
         v = self.view
@@ -145,7 +134,7 @@ class ScopePanel(QWidget):
         v.floor = self.floor.value()
         v.ref = v.floor + self.range.value()
         v.update()
-        k = f"scope{self._settings_rx}/"
+        k = f"scope{self.rx}/"
         for name, val in (("avg", self.avg.currentText()), ("colors", self.colors.currentText()),
                           ("floor", self.floor.value()), ("range", self.range.value())):
             self.settings.setValue(k + name, val)
@@ -176,6 +165,7 @@ class ScopePanel(QWidget):
 
 
 # ===================================================================== VFO + own mode buttons
+VFO_MODES = ["LSB", "USB", "CW", "CW-R", "RTTY", "AM", "FM"]
 _MODEBAR_STYLE = """
 QPushButton { padding: 2px 6px; font-size: 11px; min-height: 18px; }
 """
@@ -193,13 +183,12 @@ class BandBar(QWidget):
                           vspacing=3 if compact else 6)
         self.buttons: dict[str, QPushButton] = {}
         group = QButtonGroup(self)
-        for name in bandplan.band_names():
+        for name in bandplan.BAND_NAMES:
             b = QPushButton(name)
             b.setCheckable(True)
             if not compact:
-                b.setMinimumWidth(44)            # "70cm" / "23cm" need a little more
-            label = name if name.endswith("m") else f"{name} m"      # "20 m", "2m", "70cm"
-            b.setToolTip(f"{label}{tip_suffix} - returns to the last frequency used on that band")
+                b.setFixedWidth(44)
+            b.setToolTip(f"{name} m{tip_suffix} - returns to the last frequency used on that band")
             b.clicked.connect(lambda _=False, n=name: self.bandClicked.emit(n))
             group.addButton(b)
             flow.addWidget(b)
@@ -241,7 +230,7 @@ class VfoPanel(QWidget):
         flow = FlowLayout(self.bar, margin=2, hspacing=3, vspacing=3)
         self.mode_btns: dict[str, QPushButton] = {}
         group = QButtonGroup(self)
-        for m in models.current().modes:
+        for m in VFO_MODES:
             b = QPushButton(m); b.setCheckable(True)
             b.setToolTip(f"{m} on {'SUB' if rx else 'MAIN'}")
             b.clicked.connect(lambda _=False, m=m: radio.set_mode(rx, m))
@@ -315,8 +304,8 @@ class ReceiverStrip(QWidget):
         add_slider("RF", "RF")
         add_slider("SQL", "SQL")
         add_combo("AGC", {1: "Fast", 2: "Mid", 3: "Slow"}, "AGC")
-        add_combo("PREAMP", models.current().preamp, "Preamp")
-        add_combo("ATT", models.current().att, "ATT")
+        add_combo("PREAMP", {0: "Off", 1: "P.AMP 1", 2: "P.AMP 2"}, "Preamp")
+        add_combo("ATT", {0: "Off", 6: "6 dB", 12: "12 dB", 18: "18 dB"}, "ATT")
         self.width = _slider(0, 40, 110, "IF filter width")
         self.width_lbl = QLabel("—")
         self.width_lbl.setMinimumWidth(56)

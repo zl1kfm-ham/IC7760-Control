@@ -12,9 +12,9 @@ from ..audio import list_devices
 
 HELP = (
     "<b>In WSJT-X / JS8Call</b> (Settings → Radio): Rig <i>Hamlib NET rigctl</i>, "
-    "Network Server <i>127.0.0.1:{port}</i> (MAIN) or <i>:{port1}</i> (SUB), PTT method <i>CAT</i>, "
+    "Network Server <i>127.0.0.1:4532</i> (MAIN) or <i>:4533</i> (SUB), PTT method <i>CAT</i>, "
     "Mode <i>Data/Pkt</i>, Split <i>Rig</i> or <i>Fake It</i>.<br>"
-    "<b>fldigi</b>: Rig control → Hamlib → <i>Hamlib NET rigctl</i>, device <i>127.0.0.1:{port}</i>.<br><br>"
+    "<b>fldigi</b>: Rig control → Hamlib → <i>Hamlib NET rigctl</i>, device <i>127.0.0.1:4532</i>.<br><br>"
     "<b>Audio</b>: the program's <i>Input</i> must be where this app sends receive audio, and its "
     "<i>Output</i> where this app picks up transmit audio. Over the network that needs a virtual "
     "audio cable - e.g. the free VB-Audio Virtual Cable: choose <i>CABLE Input</i> below for "
@@ -51,7 +51,7 @@ class DigitalDialog(QDialog):
         f.addRow("CAT base port (MAIN; SUB = +1)", self.port)
         f.addRow("Receive audio to apps", self.rx_out)
         f.addRow("Transmit audio from apps", self.tx_in)
-        help_ = QLabel(HELP.format(port=cat_port, port1=cat_port + 1)); help_.setWordWrap(True)
+        help_ = QLabel(HELP); help_.setWordWrap(True)
         f.addRow(help_)
         b = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         b.accepted.connect(self.accept); b.rejected.connect(self.reject)

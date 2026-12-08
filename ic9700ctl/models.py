@@ -139,7 +139,7 @@ IC9700 = RadioModel(
 MODELS = {m.key: m for m in (IC7760, IC9700)}
 BY_ADDR = {m.civ_addr: m for m in MODELS.values()}
 
-_current: RadioModel = IC7760
+_current: RadioModel = IC9700   # IC-9700 Control
 
 
 def current() -> RadioModel:
@@ -180,4 +180,4 @@ def launch_command(model: RadioModel, demo: bool = False) -> tuple[str, list[str
         args.append("--demo")
     if getattr(sys, "frozen", False):
         return sys.executable, args
-    return sys.executable, ["-m", "icomctl", *args]
+    return sys.executable, ["-m", "ic9700ctl", *args]

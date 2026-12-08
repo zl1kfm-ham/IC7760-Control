@@ -38,17 +38,11 @@ OK, EINVAL, ENIMPL = "RPRT 0\n", "RPRT -1\n", "RPRT -11\n"
 
 def dump_state() -> str:
     """Capabilities block the Hamlib NET rigctl client reads on connect (protocol 1)."""
-    from . import models
-    m = models.current()
-    rx = [f"{lo:.6f} {hi:.6f} 0x{ALL_MODES:x} -1 -1 0x3 0x0" for lo, hi in m.coverage]
-    if m.key == "IC-7760":   # transmits 1.8-54 MHz, receives 30 kHz-60 MHz
-        tx = [f"1800000.000000 54000000.000000 0x{ALL_MODES:x} 2000 200000 0x3 0x0"]
-    else:                    # VHF/UHF: transmit range = receive range, power per band (mW)
-        tx = [f"{lo:.6f} {hi:.6f} 0x{ALL_MODES:x} 1000 {int(m.max_watts(lo) * 1000)} 0x3 0x0"
-              for lo, hi in m.coverage]
     lines = ["1", "2", "0",                                            # proto, model (NET rigctl), ITU
-             *rx, "0 0 0 0 0 0 0",                                     # rx ranges
-             *tx, "0 0 0 0 0 0 0",                                     # tx ranges (mW)
+             f"30000.000000 60000000.000000 0x{ALL_MODES:x} -1 -1 0x3 0x0",   # rx range
+             "0 0 0 0 0 0 0",
+             f"1800000.000000 54000000.000000 0x{ALL_MODES:x} 2000 200000 0x3 0x0",  # tx range (mW)
+             "0 0 0 0 0 0 0",
              f"0x{ALL_MODES:x} 1", f"0x{ALL_MODES:x} 10", f"0x{ALL_MODES:x} 100", "0 0",   # steps
              f"0x{HL_MODES['USB'] | HL_MODES['LSB'] | HL_MODES['PKTUSB'] | HL_MODES['PKTLSB']:x} 2400",
              f"0x{HL_MODES['CW'] | HL_MODES['CWR']:x} 500", f"0x{HL_MODES['AM']:x} 6000",

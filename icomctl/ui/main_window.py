@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSettings, QStandardPaths, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QColor, QPainter
+from PySide6.QtGui import QActionGroup, QColor, QPainter
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDockWidget,
                                QFileDialog, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
                                QPushButton, QSizePolicy, QSlider, QSpinBox, QToolBar, QVBoxLayout,
@@ -31,10 +31,11 @@ from .connect_dialog import ConnectDialog
 from .flow import FlowLayout, scrollable
 from ..memories import MemoryStore
 from .panels import BandBar, DiagnosticsPanel, ReceiverStrip, ScopePanel, VfoPanel, _pair, _quiet
-from .. import bandplan, models
+from .. import bandplan
 from .panels_more import FunctionsPanel, MemoriesPanel
 from .widgets import ACCENT, SUB_ACCENT, FrequencyDisplay, StationClock, make_meters, show_tx_power
 
+MODE_BUTTONS = ["LSB", "USB", "CW", "CW-R", "RTTY", "AM", "FM"]
 TUNE_STEPS = [10, 50, 100, 500, 1000, 5000]
 LAYOUT_VERSION = 9# bump when the default panel set changes, so old saved layouts are ignored
 
@@ -60,8 +61,7 @@ def passband(mode: str, width: int) -> tuple[int, int]:
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.model = models.current()
-        self.setWindowTitle(self.model.app_name)
+        self.setWindowTitle("IC-7760 Control")
         self.resize(1500, 1000)
         self.radio = RadioController(self)
         self.active_rx = MAIN
@@ -71,8 +71,7 @@ class MainWindow(QMainWindow):
         bandplan.region().changed.connect(self._region_changed)
 
         # VFOs
-        self.vfo = [FrequencyDisplay("MAIN", ACCENT),
-                    FrequencyDisplay("SUB", SUB_ACCENT, has_power=self.model.sub_onoff)]
+        self.vfo = [FrequencyDisplay("MAIN", ACCENT), FrequencyDisplay("SUB", SUB_ACCENT, has_power=True)]
         self.muted = [False, False]
         self._saved_af = [128, 128]
         for rx, v in enumerate(self.vfo):
@@ -81,18 +80,16 @@ class MainWindow(QMainWindow):
             v.muteClicked.connect(lambda rx=rx: self._toggle_mute(rx))
             v.setToolTip("Click to make active · scroll over a digit to tune it · double-click to type a "
                          "frequency · MUTE silences this receiver"
-                         + (" · ON/OFF switches the SUB receiver (dual watch)"
-                            if rx == SUB and self.model.sub_onoff else
-                            "" if rx == SUB else f" (MAIN is always on - the {self.model.key} has no MAIN off)"))
+                         + (" · ON/OFF switches the SUB receiver (dual watch)" if rx == SUB else
+                            " (MAIN is always on - the IC-7760 has no MAIN off)"))
         self.vfo[SUB].powerClicked.connect(self._toggle_sub_power)
         background().changed.connect(self.update)
         # scopes (panel = toolbar + spectrum/waterfall)
         self.scope_panels = [ScopePanel(MAIN, "MAIN", ACCENT, self.radio),
                              ScopePanel(SUB, "SUB", SUB_ACCENT, self.radio)]
         self.scope = [p.view for p in self.scope_panels]
-        for p in self.scope_panels:
-            # p.rx: on a one-scope radio the MAIN panel shows whichever band is selected
-            p.view.tuneRequested.connect(lambda hz, p=p: (self.set_active_rx(p.rx), self.radio.set_freq(p.rx, hz)))
+        for rx, sc in enumerate(self.scope):
+            sc.tuneRequested.connect(lambda hz, rx=rx: (self.set_active_rx(rx), self.radio.set_freq(rx, hz)))
         # receiver strips
         self.strips = [ReceiverStrip(MAIN, self.radio), ReceiverStrip(SUB, self.radio)]
         # PC audio + audio scope (FFT + oscilloscope of the receive audio)
@@ -118,9 +115,7 @@ class MainWindow(QMainWindow):
         self.cat.pttRequested.connect(self._cat_ptt)
         self.cat.clientsChanged.connect(lambda _n: self._update_cat_label())
         self.audio_bar.digitalClicked.connect(self._digital_settings)
-        # default port differs per radio, so two windows can both offer CAT
-        self._cat_port = int(self.settings.value("digital/cat_port",
-                                                 4532 + 2 * list(models.MODELS).index(self.model.key)))
+        self._cat_port = int(self.settings.value("digital/cat_port", 4532))
         if self.audio.digital_enabled:
             err = self.cat.start(self._cat_port)
             if err:
@@ -153,7 +148,7 @@ class MainWindow(QMainWindow):
         self.conn_btn = QPushButton("Connect…")
         self.conn_btn.clicked.connect(self._toggle_connection)
         self.demo_btn = QPushButton("Demo")
-        self.demo_btn.setToolTip(f"Run the program against a built-in simulated {self.model.key} - no radio needed")
+        self.demo_btn.setToolTip("Run the program against a built-in simulated IC-7760 - no radio needed")
         self.demo_btn.clicked.connect(self.start_demo)
         self.status_lbl = QLabel("Not connected")
         self.statusBar().addWidget(self.status_lbl, 1)
@@ -176,14 +171,14 @@ class MainWindow(QMainWindow):
         r.modeChanged.connect(self._on_mode)
         r.filterWidthChanged.connect(self._on_width)
         r.meterChanged.connect(self._on_meter)
+        r.wrongRadio.connect(self._wrong_radio)
         r.levelChanged.connect(self._on_level)
-        r.scopeFrame.connect(lambda rx, lo, hi, a: self._scope_view(rx).push(lo, hi, a, r.scope_center.get(rx, False))
-                             if self._scope_view(rx) is not None else None)
+        r.scopeFrame.connect(lambda rx, lo, hi, a: self.scope[rx].push(lo, hi, a, r.scope_center.get(rx, False))
+                             if rx in (0, 1) else None)
         r.txChanged.connect(self._on_tx)
         r.splitChanged.connect(lambda on: _quiet(self.split_btn, lambda: self.split_btn.setChecked(on)))
         r.ritChanged.connect(self._on_rit)
         r.selectedChanged.connect(lambda rx: self.set_active_rx(rx, send=False))
-        r.addressDetected.connect(self._check_model)
         r.subRxChanged.connect(self._on_sub_rx)
         r.rxFuncChanged.connect(self._on_rx_func)
         r.log.connect(lambda m: self.statusBar().showMessage(m, 5000))
@@ -304,7 +299,6 @@ class MainWindow(QMainWindow):
         self.splitDockWidget(d["SUB VFO"], d["Sub - S"], Qt.Horizontal)
         self.addDockWidget(T, d["MAIN scope"], Qt.Vertical)
         self.splitDockWidget(d["MAIN scope"], d["SUB scope"], Qt.Horizontal)
-        self._single_scope_layout()
         self.addDockWidget(T, d["Audio scope"], Qt.Vertical)   # full-width row under the scopes
 
         if side is None:
@@ -334,7 +328,6 @@ class MainWindow(QMainWindow):
             d["MAIN receiver"].raise_(); d["Band"].raise_()
         for name in ("MAIN VFO", "SUB VFO", "MAIN scope", "SUB scope") + self.CONTROL_DOCKS:
             d[name].show()
-        self._single_scope_layout()
         d["Audio scope"].setVisible(visible["Audio scope"])
         for name in ("Main - S", "Sub - S"):         # S-meters: shown by default, else as they were
             d[name].setVisible(True if first_time else visible[name])
@@ -458,22 +451,11 @@ class MainWindow(QMainWindow):
         sw = 200          # each S-meter beside its frequency display
         self.resizeDocks([d["Main - S"], d["MAIN VFO"], d["SUB VFO"], d["Sub - S"]],
                          [sw, (disp - 2 * sw) // 2, (disp - 2 * sw) // 2, sw], Qt.Horizontal)
-        if self.model.dual_scope:
-            self.resizeDocks([d["MAIN scope"], d["SUB scope"]], [disp // 2, disp // 2], Qt.Horizontal)
+        self.resizeDocks([d["MAIN scope"], d["SUB scope"]], [disp // 2, disp // 2], Qt.Horizontal)
         scope_h = int(H * (0.62 if self.panel_pos in ("left", "right") else 0.42))
         vfo_h = (120 + (34 if self.mode_buttons in ("vfo", "both") else 0)
                  + (30 if self.band_buttons in ("vfo", "both") else 0))
         self.resizeDocks([d["MAIN VFO"], d["MAIN scope"]], [vfo_h, max(250, scope_h)], Qt.Vertical)
-
-    def _single_scope_layout(self) -> None:
-        """One-scope radios (IC-9700): a single full-width "Scope" panel that shows the
-        selected band; the SUB scope panel is hidden and left out of the View menu."""
-        if self.model.dual_scope:
-            return
-        d = self.docks
-        d["MAIN scope"].setWindowTitle("Scope")
-        d["SUB scope"].hide()
-        d["SUB scope"].toggleViewAction().setVisible(False)
 
     def _balance_side_columns(self) -> None:
         d = self.docks
@@ -495,20 +477,10 @@ class MainWindow(QMainWindow):
         radio.addAction("Capture 10 s of radio data").triggered.connect(self._start_capture)
         radio.addAction("Station details…").triggered.connect(self._station_details)
         radio.addSeparator()
-        # one window per radio: open another model in its own window, or switch this one
-        other = radio.addMenu("Open another radio window")
-        for m in models.MODELS.values():
-            other.addAction(f"{m.key}").triggered.connect(lambda _=False, m=m: self.open_radio_window(m))
-            other.addAction(f"{m.key} - demo (no radio)").triggered.connect(
-                lambda _=False, m=m: self.open_radio_window(m, demo=True))
-        switch = radio.addMenu(f"This window's radio: {self.model.key}")
-        sgroup = QActionGroup(self)
-        for m in models.MODELS.values():
-            a = switch.addAction(m.key)
-            a.setCheckable(True)
-            a.setChecked(m is self.model)
-            sgroup.addAction(a)
-            a.triggered.connect(lambda _=False, m=m: self.switch_model(m))
+        # the IC-9700 has its own program
+        radio.addAction("Open IC-9700 Control").triggered.connect(lambda: self.open_other_program())
+        radio.addAction("Open IC-9700 Control - demo (no radio)").triggered.connect(
+            lambda: self.open_other_program(demo=True))
         radio.addSeparator()
         radio.addAction("Exit").triggered.connect(self.close)
 
@@ -629,8 +601,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self, "About IC7760 Control",
             f"<h3>IC7760 Control {__version__}</h3>"
-            f"<p>Control software for the Icom IC-7760 and IC-9700. This window controls the "
-            f"{self.model.key}.</p>"
+            "<p>Control software for the Icom IC-7760.</p>"
             "<p>Copyright © 2026 the IC7760 Control contributors.</p>"
             "<p>This program is free software: you can redistribute it and/or modify it under the "
             "terms of the GNU General Public License as published by the Free Software Foundation, "
@@ -671,7 +642,6 @@ class MainWindow(QMainWindow):
         if geo is not None:
             self.restoreGeometry(geo)
         self._restored = state is not None and bool(self.restoreState(state, LAYOUT_VERSION))
-        self._single_scope_layout()   # a layout saved by 0.9.0 test builds still had two
         self.apply_mode_buttons()     # the saved layout may not match the current choice
         if self.settings.value("ui/locked", False) in (True, "true"):
             self._lock_action.setChecked(True)
@@ -715,7 +685,7 @@ class MainWindow(QMainWindow):
         mlay = FlowLayout(modes)
         self.mode_group = QButtonGroup(self)
         self.mode_btns = {}
-        for m in self.model.modes:
+        for m in MODE_BUTTONS:
             b = QPushButton(m); b.setCheckable(True); b.setFixedWidth(56)
             b.clicked.connect(lambda _=False, m=m: self.radio.set_mode(self.active_rx, m))
             self.mode_group.addButton(b); self.mode_btns[m] = b
@@ -750,8 +720,7 @@ class MainWindow(QMainWindow):
         self.rit_btn.toggled.connect(self.radio.set_rit)
         self.dtx_btn = QPushButton("ΔTX"); self.dtx_btn.setCheckable(True)
         self.dtx_btn.toggled.connect(self.radio.set_dtx)
-        self.rit_hz = QSpinBox(); self.rit_hz.setRange(-self.model.rit_max, self.model.rit_max)
-        self.rit_hz.setSingleStep(10)
+        self.rit_hz = QSpinBox(); self.rit_hz.setRange(-9999, 9999); self.rit_hz.setSingleStep(10)
         self.rit_hz.setSuffix(" Hz"); self.rit_hz.setKeyboardTracking(False)
         self.rit_hz.setToolTip("RIT / ΔTX offset (acts on the selected receiver)")
         self.rit_hz.valueChanged.connect(self.radio.set_rit_offset)
@@ -762,11 +731,6 @@ class MainWindow(QMainWindow):
         for w in (swap, self.split_btn, self.subrx_btn, _pair("Step", self.step),
                   self.rit_btn, self.dtx_btn, self.rit_hz, clr):
             rl.addWidget(w)
-        # IC-9700: SUB band always on, no delta-TX
-        self.subrx_btn.setVisible(self.model.sub_onoff)
-        self.dtx_btn.setVisible(self.model.has_dtx)
-        if not self.model.has_dtx:
-            self.rit_hz.setToolTip("RIT offset (acts on the selected band)")
         panels["Receiver"] = rxbox
 
         # transmit: power (with watts), mic gain, AMP drive limit, interlock, PTT
@@ -804,62 +768,15 @@ class MainWindow(QMainWindow):
         return panels
 
     # ------------------------------------------------------------ RF power / amplifier
-    def max_watts(self) -> float:
-        """Full power on the transmitting band: 200 W (IC-7760); IC-9700 100 / 75 / 10 W
-        on 2 m / 70 cm / 23 cm."""
-        return self.model.max_watts(self.radio.freq[self.radio.selected])
+    MAX_WATTS = 200          # IC-7760
 
-    def watts_to_level(self, w: float) -> int:
-        return max(0, min(255, round(w / self.max_watts() * 255)))
+    @classmethod
+    def watts_to_level(cls, w: float) -> int:
+        return max(0, min(255, round(w / cls.MAX_WATTS * 255)))
 
-    def level_to_watts(self, lvl: int) -> float:
-        return lvl / 255 * self.max_watts()
-
-    # ------------------------------------------------------------ radio models / windows
-    def open_radio_window(self, model, demo: bool = False) -> None:
-        """Start another copy of the program for a radio; it has its own window and settings."""
-        from PySide6.QtCore import QProcess
-        prog, args = models.launch_command(model, demo)
-        if not QProcess.startDetached(prog, args):
-            QMessageBox.warning(self, "Open radio window", f"Couldn't start a window for the {model.key}.")
-        else:
-            self.statusBar().showMessage(f"Opening a {model.key} window…", 5000)
-
-    def switch_model(self, model) -> None:
-        if model is self.model:
-            return
-        if QMessageBox.question(
-                self, "Change radio",
-                f"Close this window and reopen it for the {model.key}?\n\n"
-                f"Each radio keeps its own settings, so the {self.model.key} settings stay as they are."
-                ) != QMessageBox.Yes:
-            for a in self.findChildren(QAction):        # put the tick back
-                if a.isCheckable() and a.text() == self.model.key:
-                    a.setChecked(True)
-            return
-        self.open_radio_window(model)
-        self.close()
-
-    def _check_model(self, _addr: int) -> None:
-        """19 00 says which radio answered: warn if this window is set up for the other one."""
-        found = self.radio.detected_model
-        if not found or found is self.model or getattr(self, "_model_warned", False):
-            return
-        self._model_warned = True
-        # the radio controller has already stopped sending: the two radios' commands differ
-        # (MAIN/SUB frequency, menu numbers), so this window must not drive that radio
-        self.radio.disconnect_radio(f"Wrong window: the radio is an {found.key}")
-        self.statusBar().showMessage(f"The radio is an {found.key}: this {self.model.key} window "
-                                     "has disconnected", 0)
-        if QMessageBox.question(
-                self, "Different radio",
-                f"The radio that answered is an {found.key}, but this window is set up for the "
-                f"{self.model.key}, so it has disconnected without changing anything on the radio."
-                f"\n\nOpen an {found.key} window and connect from there? (Use the "
-                f"\"{found.app_name}\" shortcut next time.)",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
-            self.open_radio_window(found)
-        self._model_warned = False      # ask again on the next connect
+    @classmethod
+    def level_to_watts(cls, lvl: int) -> float:
+        return lvl / 255 * cls.MAX_WATTS
 
     def _level_moved(self, name: str, v: int) -> None:
         if name == "PWR":
@@ -905,19 +822,6 @@ class MainWindow(QMainWindow):
         self._sync_mode_buttons()
         if hasattr(self, "band_bar"):
             self.band_bar.show_freq(self.radio.freq[rx])
-        if not self.model.dual_scope and hasattr(self, "scope_panels"):
-            # one scope on the radio: one panel, showing the selected band
-            self.scope_panels[MAIN].set_receiver(rx, "MAIN" if rx == MAIN else "SUB",
-                                                 ACCENT if rx == MAIN else SUB_ACCENT)
-            self.scope[MAIN].set_rx_freq(self.radio.freq[rx])
-            self._update_passband(rx)
-        if not self.model.cmd29 and hasattr(self, "strips"):
-            # IC-9700: receive controls only reach the selected band
-            for i, s in enumerate(self.strips):
-                s.setEnabled(i == rx)
-                s.setToolTip("" if i == rx else
-                             f"The {self.model.key} adjusts only the selected band: click this "
-                             "receiver's frequency display to select it first")
         strip = self.docks.get("SUB receiver" if rx else "MAIN receiver")
         if strip is not None and self.tabifiedDockWidgets(strip):
             strip.raise_()           # side layout: show the active receiver's tab
@@ -1043,7 +947,7 @@ class MainWindow(QMainWindow):
         """Last frequency used on each band; one outside the region's band edges goes
         back to the band's default."""
         plan = bandplan.region().plan
-        for name in bandplan.band_names():
+        for name in bandplan.BAND_NAMES:
             lo, hi, default = plan[name]
             try:
                 hz = int(self.settings.value(f"band/{name}", default))
@@ -1067,7 +971,7 @@ class MainWindow(QMainWindow):
         self.radio.set_freq(rx, self.band_memory[name])
         # SSB convention: LSB below 10 MHz (except 60 m), USB above
         if self.radio.mode[rx] in ("LSB", "USB"):
-            want = "LSB" if bandplan.lsb_band(name) else "USB"
+            want = "LSB" if name in ("160", "80", "40") else "USB"
             if want != self.radio.mode[rx]:
                 self.radio.set_mode(rx, want)
 
@@ -1122,14 +1026,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ radio events
     def _on_connected(self, desc: str) -> None:
         demo = bool(self.radio.transport and self.radio.transport.name == "simulator")
-        self._model_warned = False
-        self.set_active_rx(self.radio.selected, send=False)
-        self.status_lbl.setText(f"DEMO MODE - simulated radio, nothing is sent to a real {self.model.key}"
+        self.status_lbl.setText("DEMO MODE - simulated radio, nothing is sent to a real IC-7760"
                                 if demo else f"Connected: {desc}")
         self.conn_btn.setText("Disconnect")
         self.demo_btn.setEnabled(not demo)
         self.clock.set_demo(demo)
-        self.setWindowTitle(f"{self.model.app_name} - DEMO" if demo else self.model.app_name)
+        self.setWindowTitle("IC-7760 Control - DEMO" if demo else "IC-7760 Control")
         if self.settings.value("tx/amp_on", False) in (True, "true") and not self.amp_btn.isChecked():
             self.amp_btn.setChecked(True)     # amplifier mode was on last time: re-apply the limit
 
@@ -1138,7 +1040,7 @@ class MainWindow(QMainWindow):
         self.conn_btn.setText("Connect…")
         self.demo_btn.setEnabled(True)
         self.clock.set_demo(False)
-        self.setWindowTitle(self.model.app_name)
+        self.setWindowTitle("IC-7760 Control")
         self._on_tx(False)
 
     def _on_freq(self, rx: int, hz: int) -> None:
@@ -1146,8 +1048,7 @@ class MainWindow(QMainWindow):
             self.vfo[rx].set_freq(hz)
             if rx == self.active_rx:
                 self.band_bar.show_freq(hz)
-            if self._scope_view(rx) is not None:
-                self._scope_view(rx).set_rx_freq(hz)
+            self.scope[rx].set_rx_freq(hz)
             self.meters["S" if rx == MAIN else "S-SUB"].freq_hz = hz   # S9 reference: 30 MHz up differs
 
     def _on_level(self, name: str, value: int) -> None:
@@ -1164,6 +1065,28 @@ class MainWindow(QMainWindow):
             _quiet(s, lambda: s.setValue(value))
         if name == "PWR":
             self.pwr_lbl.setText(f"{self.level_to_watts(value):.0f} W")
+
+    def open_other_program(self, demo: bool = False) -> None:
+        """Start IC-9700 Control: a separate program with its own window and settings."""
+        from .. import other_program
+        if other_program.start(demo):
+            self.statusBar().showMessage(f"Opening {other_program.NAME}…", 5000)
+        else:
+            QMessageBox.warning(self, other_program.NAME,
+                                f"Couldn't start {other_program.NAME}. Is it installed? "
+                                "(Run the installer again and tick it.)")
+
+    def _wrong_radio(self, model: str) -> None:
+        """Connected to an IC-9700: the radio controller has already stopped sending."""
+        self.radio.disconnect_radio(f"The radio is an {model}")
+        self.statusBar().showMessage(f"The radio is an {model}: disconnected", 0)
+        if QMessageBox.question(
+                self, "Different radio",
+                f"The radio that answered is an {model}. IC7760 Control is for the IC-7760, so it "
+                f"has disconnected without changing anything on the radio.\n\n"
+                f"Open IC-9700 Control and connect from there?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
+            self.open_other_program()
 
     def _on_meter(self, name: str, raw: int) -> None:
         m = self.meters.get(name)
@@ -1199,18 +1122,7 @@ class MainWindow(QMainWindow):
         width = r.width[rx] or default_width(r.mode[rx], r.filter[rx])
         if r.mode[rx] == "FM":
             width = default_width("FM", r.filter[rx])
-        view = self._scope_view(rx)
-        if view is not None:
-            view.set_passband(*passband(r.mode[rx], width))
-
-    def _scope_view(self, rx: int):
-        """The spectrum showing this receiver, or None (one-scope radio, other band selected)."""
-        if rx not in (MAIN, SUB):
-            return None
-        if self.model.dual_scope:
-            return self.scope[rx]
-        p = self.scope_panels[MAIN]
-        return p.view if p.rx == rx else None
+        self.scope[rx].set_passband(*passband(r.mode[rx], width))
 
     def _on_rit(self, name: str, value: int) -> None:
         if name == "RIT":

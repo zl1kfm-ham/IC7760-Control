@@ -6,7 +6,7 @@ Region 1: Europe, Africa, Middle East, northern Asia
 Region 2: the Americas
 Region 3: Asia-Pacific, including New Zealand and Australia
 
-The edges are the usual ITU / national allocations for HF, 6 m, 2 m, 70 cm and 23 cm. Some countries differ
+The edges are the usual ITU / national allocations for HF and 6 m. Some countries differ
 (60 m especially), so check your own licence conditions. The default frequency for each
 band is where the app first tunes it; after that, each band remembers the last frequency used.
 """
@@ -14,20 +14,28 @@ from __future__ import annotations
 
 from PySide6.QtCore import QObject, QSettings, Signal
 
-from . import models
+BAND_NAMES = ("160", "80", "60", "40", "30", "20", "17", "15", "12", "10", "6")
 
-# The bands (HF + 6 m for the IC-7760, 2 m / 70 cm / 23 cm for the IC-9700) come from the
-# radio model: band -> (low Hz, high Hz, default Hz) for each region.
-PLANS = {1: None, 2: None, 3: None}
-
-
-def band_names() -> tuple:
-    return models.current().band_names
-
-
-def lsb_band(name: str) -> bool:
-    """SSB convention: LSB below 10 MHz (except 60 m), USB above."""
-    return name in models.current().lsb_bands
+# band -> (low Hz, high Hz, default Hz)
+_COMMON = {
+    "30": (10_100_000, 10_150_000, 10_136_000),
+    "20": (14_000_000, 14_350_000, 14_074_000),
+    "17": (18_068_000, 18_168_000, 18_100_000),
+    "15": (21_000_000, 21_450_000, 21_074_000),
+    "12": (24_890_000, 24_990_000, 24_915_000),
+    "10": (28_000_000, 29_700_000, 28_074_000),
+}
+PLANS = {
+    1: {"160": (1_810_000, 2_000_000, 1_840_000), "80": (3_500_000, 3_800_000, 3_573_000),
+        "60": (5_351_500, 5_366_500, 5_357_000), "40": (7_000_000, 7_200_000, 7_074_000),
+        **_COMMON, "6": (50_000_000, 52_000_000, 50_313_000)},
+    2: {"160": (1_800_000, 2_000_000, 1_840_000), "80": (3_500_000, 4_000_000, 3_573_000),
+        "60": (5_330_500, 5_406_400, 5_357_000), "40": (7_000_000, 7_300_000, 7_074_000),
+        **_COMMON, "6": (50_000_000, 54_000_000, 50_313_000)},
+    3: {"160": (1_800_000, 2_000_000, 1_840_000), "80": (3_500_000, 3_900_000, 3_573_000),
+        "60": (5_351_500, 5_366_500, 5_357_000), "40": (7_000_000, 7_300_000, 7_074_000),
+        **_COMMON, "6": (50_000_000, 54_000_000, 50_313_000)},
+}
 REGION_NAMES = {1: "Region 1 - Europe, Africa, Middle East",
                 2: "Region 2 - the Americas",
                 3: "Region 3 - Asia-Pacific (NZ, Australia)"}
@@ -59,7 +67,7 @@ class _Region(QObject):
 
     @property
     def plan(self) -> dict:
-        return models.current().band_plans[self.value]
+        return PLANS[self.value]
 
 
 _region: _Region | None = None

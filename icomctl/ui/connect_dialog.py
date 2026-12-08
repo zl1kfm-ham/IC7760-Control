@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QLabel, QLineEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
                                QWidget, QHBoxLayout)
 
-from .. import civ, models, credentials
+from .. import civ, credentials
 from ..simulator import SimulatorTransport
 from ..icomlan import IcomLanTransport, discover
 from ..transports import SerialTransport, TcpTransport, Transport
@@ -28,17 +28,17 @@ def list_serial_ports() -> list[tuple[str, str]]:
 class ConnectDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Connect to {models.current().key}")
+        self.setWindowTitle("Connect to IC-7760")
         self.setMinimumWidth(440)
         s = QSettings()
 
         self.kind = QComboBox(); self.kind.addItems(KINDS)
-        self.addr = QLineEdit(s.value("conn/addr", f"{models.current().civ_addr:02X}"))
+        self.addr = QLineEdit(s.value("conn/addr", f"{civ.DEFAULT_RADIO_ADDR:02X}"))
         self.addr.setInputMask("HH")
         self.stack = QStackedWidget()
 
         # simulator
-        sim = QLabel(f"Built-in fake {models.current().key} for trying the interface without a radio.")
+        sim = QLabel("Built-in fake IC-7760 for trying the interface without a radio.")
         sim.setWordWrap(True)
         self.stack.addWidget(sim)
 
@@ -150,9 +150,9 @@ class ConnectDialog(QDialog):
 
     def radio_addr(self) -> int:
         try:
-            return int(self.addr.text() or "0", 16) or models.current().civ_addr
+            return int(self.addr.text() or "0", 16) or civ.DEFAULT_RADIO_ADDR
         except ValueError:
-            return models.current().civ_addr
+            return civ.DEFAULT_RADIO_ADDR
 
     def build_transport(self) -> Transport:
         s = QSettings()

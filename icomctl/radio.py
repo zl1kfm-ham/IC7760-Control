@@ -9,11 +9,12 @@ import time
 import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import civ, models
+from . import civ
 from .scheduler import PRIO_POLL, PRIO_PTT, PRIO_READ, PRIO_SET, CivScheduler, Command
 from .transports import Transport
 
 MAIN, SUB = 0, 1
+IC9700_ADDR = 0xA2        # the IC-9700's CI-V address: it has its own program, IC-9700 Control
 log = logging.getLogger("icomctl.radio")
 
 METER_NAMES = {
@@ -100,6 +101,7 @@ class RadioController(QObject):
     selectedChanged = Signal(int)             # radio's MAIN/SUB operating band changed
     subRxChanged = Signal(bool)               # SUB receiver (dual watch) on/off
     addressDetected = Signal(int)
+    wrongRadio = Signal(str)                  # connected to another model (IC-9700): halted
     captureFinished = Signal(str)             # path
 
     audioFrame = Signal(object, int)          # receive audio: np.float32 samples, sample rate
@@ -114,9 +116,7 @@ class RadioController(QObject):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.transport: Transport | None = None
-        self.model = models.current()
-        self.radio_addr = self.model.civ_addr
-        self.detected_model: models.RadioModel | None = None   # what 19 00 says is connected
+        self.radio_addr = civ.DEFAULT_RADIO_ADDR
         self.ctrl_addr = civ.DEFAULT_CONTROLLER_ADDR
         self.parser = civ.FrameParser()
         self.freq = [0, 0]
@@ -148,12 +148,10 @@ class RadioController(QObject):
         self.levelChanged.connect(self.level_values.__setitem__)
         self.splitChanged.connect(lambda on: setattr(self, "split", on))
         self._problem_counts: dict[bytes, int] = {}
-        # reads the radio keeps refusing (NG) in the current mode, e.g. filter width or twin
-        # PBT in FM on the IC-9700: after 3 refusals they are not polled again until the mode
-        # or the selected band changes
+        # reads the radio keeps refusing (NG), e.g. in a mode where they don't apply: after 3
+        # refusals they are not polled again until the mode changes (or the next connect)
         self._refused: dict[tuple, int] = {}
-        self._radio_sel = MAIN
-        self.halted = False   # connected to a different model than this window's: send nothing
+        self.halted = False   # connected to an IC-9700: send nothing (see wrongRadio)
         self.log.connect(lambda m: log.info("%s", m))
 
         self._poll = QTimer(self)
@@ -171,16 +169,9 @@ class RadioController(QObject):
         self.disconnect_radio()
         self.radio_addr = radio_addr
         self.parser = civ.FrameParser()
-        self.sched.clear()
-        self.detected_model = None
-        # without command 29 there is one S-meter: the selected receiver's
-        self._rx_meters_ok = self.model.cmd29
-        self._rx_meter_fails = 0
         self._refused.clear()
-        self._radio_sel = self.selected   # MAIN/SUB as the radio has it (vs. what we asked for)
         self.halted = False
-        if not self.model.sub_onoff:
-            self.sub_rx = True             # IC-9700: MAIN and SUB bands are always both on
+        self.sched.clear()
         transport.on_data = self._rx_bytes.emit
         transport.on_error = self._rx_error.emit
         transport.on_audio = self._rx_audio.emit
@@ -269,16 +260,8 @@ class RadioController(QObject):
 
     # ------------------------------------------------------------ sending
     def _write_cmd(self, c: Command) -> None:
-        if not self.transport:
-            return
-        payload = c.payload
-        if c.cmd == civ.CMD_VFO and payload and payload[0] in (0xD0, 0xD1):
-            self._radio_sel = payload[0] - 0xD0       # the band the radio has selected from now on
-        elif self.model.sel_unsel and c.cmd in (civ.CMD_SEL_FREQ, civ.CMD_SEL_MODE) and payload:
-            # IC-9700: 25/26 take 00 = selected band, 01 = the other band, not MAIN/SUB.
-            # Translated here, when it is sent, so a MAIN/SUB switch queued before it counts.
-            payload = (0x00 if payload[0] == self._radio_sel else 0x01,) + tuple(payload[1:])
-        self.transport.write(civ.encode(self.radio_addr, c.cmd, *payload, ctrl=self.ctrl_addr))
+        if self.transport:
+            self.transport.write(civ.encode(self.radio_addr, c.cmd, *c.payload, ctrl=self.ctrl_addr))
 
     def send(self, cmd: int, *payload, key=None, prio: int = PRIO_SET) -> None:
         """Queue a set command (see scheduler.py for ordering/coalescing rules)."""
@@ -293,7 +276,7 @@ class RadioController(QObject):
         self.sched.submit_read(cmd, *payload, key=key, prio=prio)
 
     def set_freq(self, rx: int, hz: int) -> None:
-        hz = self.model.clamp_freq(int(hz))
+        hz = max(30_000, min(60_000_000, int(hz)))
         self.send(civ.CMD_SEL_FREQ, rx, civ.freq_to_bcd(hz), key=("freq", rx))
         self.freq[rx] = hz
         self.freqChanged.emit(rx, hz)
@@ -311,21 +294,10 @@ class RadioController(QObject):
         self.read_rx(rx, "WIDTH", prio=PRIO_READ)   # width depends on mode + FIL
 
     # -- per-receiver functions (29 prefix) --
-    # Radios without command 29 (IC-9700) apply these to the selected band only, so the
-    # other receiver's controls send nothing until that receiver is selected.
-    def can_set_rx(self, rx: int) -> bool:
-        return self.model.cmd29 or rx == self.selected
-
     def set_rx(self, rx: int, name: str, value: int) -> None:
         kind, cmd, sub = RX_FUNCS[name]
-        if self.model.cmd29:
-            head = (rx, cmd) if sub is None else (rx, cmd, sub)
-            self.send(civ.CMD_RX, *head, _encode_value(kind, value), key=("rx", rx, name))
-        elif rx == self.selected:
-            head = (cmd,) if sub is None else (cmd, sub)
-            self.send(*head, _encode_value(kind, value), key=("rx", rx, name))
-        else:
-            return                       # not the selected band: the radio can't set it
+        head = (rx, cmd) if sub is None else (rx, cmd, sub)
+        self.send(civ.CMD_RX, *head, _encode_value(kind, value), key=("rx", rx, name))
         self.rx_funcs[rx][name] = value
         self.rxFuncChanged.emit(rx, name, value)     # keep every control showing it in step
         if name == "WIDTH":
@@ -336,31 +308,26 @@ class RadioController(QObject):
 
     def read_rx(self, rx: int, name: str, prio: int = PRIO_POLL) -> None:
         _kind, cmd, sub = RX_FUNCS[name]
-        if self.model.cmd29:
-            head = (rx, cmd) if sub is None else (rx, cmd, sub)
-            self.read(civ.CMD_RX, *head, key=("rx", rx, name), prio=prio)
-        elif rx == self.selected:
-            head = (cmd,) if sub is None else (cmd, sub)
-            self.read(*head, key=("rx", rx, name), prio=prio)
+        head = (rx, cmd) if sub is None else (rx, cmd, sub)
+        self.read(civ.CMD_RX, *head, key=("rx", rx, name), prio=prio)
 
     def set_width_hz(self, rx: int, hz: int) -> None:
         self.set_rx(rx, "WIDTH", civ.filter_width_index(self.mode[rx], hz))
 
-    # -- transmit audio source: DATA OFF MOD menu item (IC-7760 1A 05 01 29, IC-9700 01 15);
-    #    the values (MIC/USB/LAN) differ per model too, see models.py --
+    # -- transmit audio source (IC-7760 menu item 129 = DATA OFF MOD; 00 MIC, 01 USB, 09 LAN) --
     def read_data_off_mod(self) -> None:
-        self.read(civ.CMD_EXT, 0x05, self.model.menu_data_off_mod, key="data-off-mod", prio=PRIO_READ)
+        self.read(civ.CMD_EXT, 0x05, 0x01, 0x29, key="data-off-mod", prio=PRIO_READ)
 
     def set_data_off_mod(self, value: int) -> None:
-        self.send(civ.CMD_EXT, 0x05, self.model.menu_data_off_mod, value, key="data-off-mod")
+        self.send(civ.CMD_EXT, 0x05, 0x01, 0x29, value, key="data-off-mod")
         log.info("DATA OFF MOD -> %02X", value)
 
-    # DATA MOD (IC-7760 01 30, IC-9700 01 16): the audio input used in data modes (USB-D etc.)
+    # menu item 130 = DATA MOD: the audio input used in data modes (USB-D etc.)
     def read_data_mod(self) -> None:
-        self.read(civ.CMD_EXT, 0x05, self.model.menu_data_mod, key="data-mod", prio=PRIO_READ)
+        self.read(civ.CMD_EXT, 0x05, 0x01, 0x30, key="data-mod", prio=PRIO_READ)
 
     def set_data_mod(self, value: int) -> None:
-        self.send(civ.CMD_EXT, 0x05, self.model.menu_data_mod, value, key="data-mod")
+        self.send(civ.CMD_EXT, 0x05, 0x01, 0x30, value, key="data-mod")
         log.info("DATA MOD -> %02X", value)
 
     # -- RIT / delta-TX (act on the selected receiver) --
@@ -371,7 +338,7 @@ class RadioController(QObject):
         self.send(civ.CMD_RIT, 0x02, 0x01 if on else 0x00, key="dtx-on")
 
     def set_rit_offset(self, hz: int) -> None:
-        hz = max(-self.model.rit_max, min(self.model.rit_max, int(hz)))
+        hz = max(-9999, min(9999, int(hz)))
         self.send(civ.CMD_RIT, 0x00, civ.freq_to_bcd(abs(hz), 2), 0x01 if hz < 0 else 0x00, key="rit-hz")
 
     # -- scope --
@@ -394,18 +361,10 @@ class RadioController(QObject):
         the scope(s) it is showing, so in single-scope mode SUB never sends a sweep."""
         self.send(civ.CMD_SCOPE, civ.SCOPE_ONOFF, 0x01)
         self.send(civ.CMD_SCOPE, civ.SCOPE_OUTPUT, 0x01)
-        if self.model.dual_scope:
-            self.set_scope_dual(True)
-        else:
-            self._scope_follow(self.selected)
+        self.set_scope_dual(True)
 
     def set_scope_dual(self, on: bool) -> None:
-        if self.model.dual_scope:
-            self.send(civ.CMD_SCOPE, civ.SCOPE_SINGLE_DUAL, 0x01 if on else 0x00, key="scope-dual")
-
-    def _scope_follow(self, rx: int) -> None:
-        """Single-scope radios (IC-9700): 27 12 shows the scope of the selected band."""
-        self.send(civ.CMD_SCOPE, civ.SCOPE_MAINSUB, rx, key="scope-mainsub")
+        self.send(civ.CMD_SCOPE, civ.SCOPE_SINGLE_DUAL, 0x01 if on else 0x00, key="scope-dual")
 
     def read_scope_settings(self) -> None:
         for rx in (MAIN, SUB):
@@ -415,20 +374,12 @@ class RadioController(QObject):
     def select_receiver(self, rx: int) -> None:
         """Make MAIN (07 D0) or SUB (07 D1) the operating band; read back with 07 D2."""
         self.selected = rx
-        if not self.model.cmd29:
-            self._refused.clear()         # plain reads now reach the other band, in its own mode
         self.send(civ.CMD_VFO, 0xD0 + rx, key="vfo-select")
-        if not self.model.dual_scope:
-            self._scope_follow(rx)
         self.read(civ.CMD_VFO, 0xD2, key="vfo-select", prio=PRIO_READ)
         log.info("select %s", "SUB" if rx else "MAIN")
 
     def set_sub_rx(self, on: bool) -> None:
         """SUB receiver on/off (dual watch): 07 C1 on, 07 C0 off, read with 07 C2."""
-        if not self.model.sub_onoff:      # IC-9700: SUB band is always on
-            self.sub_rx = True
-            self.subRxChanged.emit(True)
-            return
         self.send(civ.CMD_VFO, 0xC1 if on else 0xC0, key="sub-rx")
         if on:
             self.set_scope_dual(True)     # so the SUB scope streams too
@@ -486,8 +437,7 @@ class RadioController(QObject):
             self.read(civ.CMD_METER, civ.MTR_S, key=("mtr", civ.MTR_S))
         if t % 20 == 15:
             for name in GLOBAL_FUNCS:
-                if name != "ATU" or self.model.has_atu:
-                    self.read_func(name)
+                self.read_func(name)
         if t % 3 == 0:
             for rx in (MAIN, SUB):
                 self.read(civ.CMD_SEL_FREQ, rx, key=("freq", rx), prio=PRIO_READ)
@@ -496,8 +446,7 @@ class RadioController(QObject):
                 self.read(civ.CMD_SEL_MODE, rx, key=("mode", rx), prio=PRIO_READ)
             self.read(civ.CMD_TX, 0x00, key="ptt", prio=PRIO_READ)
             self.read(civ.CMD_VFO, 0xD2, key="vfo-select")     # follow the radio's MAIN/SUB key
-            if self.model.sub_onoff:
-                self.read(civ.CMD_VFO, 0xC2, key="sub-rx")     # and its SUB receiver on/off
+            self.read(civ.CMD_VFO, 0xC2, key="sub-rx")         # and its SUB receiver on/off
         if t % 10 == 0:
             self.read(civ.CMD_METER, civ.MTR_VD, key=("mtr", civ.MTR_VD))
             self.read(civ.CMD_METER, civ.MTR_ID, key=("mtr", civ.MTR_ID))
@@ -508,7 +457,7 @@ class RadioController(QObject):
             for code in LEVEL_NAMES:
                 self.read(civ.CMD_LEVEL, code, key=("lvl", code))
             self.read(civ.CMD_SPLIT, key="split")
-            for sub in ((0x00, 0x01, 0x02) if self.model.has_dtx else (0x00, 0x01)):
+            for sub in (0x00, 0x01, 0x02):
                 self.read(civ.CMD_RIT, sub, key=("rit-read", sub))
         if t % 20 == 11:
             for rx in (MAIN, SUB):
@@ -552,18 +501,15 @@ class RadioController(QObject):
             if f.src == self.ctrl_addr:      # our own echo
                 continue
             if f.cmd == civ.CMD_READ_ID and len(f.body) >= 2 and f.body[0] == 0x00:
-                # the reply carries the model ID (B2 = IC-7760, A2 = IC-9700)
-                self.detected_model = models.BY_ADDR.get(f.body[1])
-                if self.detected_model and self.detected_model is not self.model:
-                    log.warning("connected radio reports model %s, this window is set up for %s"
-                                " - sending nothing more to it", self.detected_model.key, self.model.key)
-                    # this window's commands mean different things on that radio (MAIN/SUB
-                    # frequency, menu numbers...): stop at once, before anything is changed
+                if f.body[1] == IC9700_ADDR:
+                    # an IC-9700: its commands differ (MAIN/SUB frequency, menu numbers),
+                    # so stop at once before anything is changed, and say so
+                    log.warning("the radio is an IC-9700 (CI-V A2h): sending nothing more to it")
                     self.halted = True
                     self._poll.stop()
                     self._pump_timer.stop()
                     self.sched.clear()
-                    self.addressDetected.emit(f.src)
+                    self.wrongRadio.emit("IC-9700")
                     return
                 if f.src != self.radio_addr:
                     self.log.emit(f"Radio reports CI-V address {f.src:02X}h (was set to "
@@ -575,15 +521,6 @@ class RadioController(QObject):
             if f.src != self.radio_addr:
                 continue
             c = self.sched.in_flight
-            if self.model.sel_unsel and f.cmd in (civ.CMD_SEL_FREQ, civ.CMD_SEL_MODE) and f.body:
-                # IC-9700: 00 = selected band, 01 = the other one. Turn it into MAIN/SUB (before
-                # the scheduler matches it to its read): from the read that asked, which knows
-                # which band it meant, else from the radio's current selection
-                if c is not None and c.is_read and c.cmd == f.cmd and c.payload:
-                    rx = c.payload[0]
-                else:
-                    rx = self._radio_sel if f.body[0] == 0 else 1 - self._radio_sel
-                f = civ.Frame(f.dst, f.src, f.cmd, bytes([rx]) + f.body[1:])
             if not self.sched.on_frame(f):
                 continue          # stale poll reply superseded by a newer user change
             if (c is not None and c.cmd == civ.CMD_RX and f.cmd != civ.CMD_RX
@@ -609,28 +546,14 @@ class RadioController(QObject):
             self._update_mode(b[0], b[1], b[3], bool(b[2]))
         elif f.cmd == civ.CMD_RX and len(b) >= 3:
             self._rx_reply(b[0], b[1], b[2:])
-        elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == self.model.menu_data_off_mod:
+        elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == b"\x01\x29":
             self.dataOffModChanged.emit(b[3])
-        elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == self.model.menu_data_mod:
+        elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == b"\x01\x30":
             self.dataModChanged.emit(b[3])
-        elif (not self.model.cmd29 and b
-              and ((f.cmd, b[0]) in RX_FUNC_BY_CODE or (f.cmd, None) in RX_FUNC_BY_CODE)
-              and (f.cmd, b[0]) not in GLOBAL_BY_CODE
-              and not (f.cmd == civ.CMD_LEVEL and b[0] in LEVEL_NAMES)):
-            # no command 29: a plain receive-function reply is for the selected band
-            self._rx_reply(self.selected, f.cmd, b)
         elif f.cmd == civ.CMD_VFO and len(b) >= 2:
-            if b[0] == 0xD2 and b[1] in (MAIN, SUB):
-                self._radio_sel = b[1]
             if b[0] == 0xD2 and b[1] in (MAIN, SUB) and b[1] != self.selected:
                 self.selected = b[1]
                 log.info("radio reports %s selected", "SUB" if b[1] else "MAIN")
-                if not self.model.dual_scope:
-                    self._scope_follow(b[1])
-                if not self.model.cmd29:          # controls now act on the other band: read it
-                    self._refused.clear()
-                    for name in RX_FUNCS:
-                        self.read_rx(b[1], name, prio=PRIO_READ)
                 self.selectedChanged.emit(b[1])
             elif b[0] == 0xC2 and bool(b[1]) != self.sub_rx:
                 self.sub_rx = bool(b[1])
@@ -759,12 +682,10 @@ class RadioController(QObject):
         arr = np.frombuffer(b"".join(buf["parts"]), dtype=np.uint8)
         if not arr.size:
             return
-        if arr.max() > self.model.scope_amp_max:
-            # amplitudes run 0-200 (IC-7760) / 0-160 (IC-9700); above that the frame was misparsed
+        if arr.max() > civ.SCOPE_MAX_AMPLITUDE:
+            # IC-7760 amplitudes are 0-200; anything above means the frame was misparsed
             self.scope_stats["bad"] += 1
             return
-        if not self.model.dual_scope:
-            rx = self.selected        # one scope, showing the selected band (27 12 follows it)
         if self._scope_len.get(rx) not in (None, arr.size):
             self.scope_stats["resized"] += 1
         self._scope_len[rx] = arr.size

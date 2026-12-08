@@ -4,9 +4,9 @@
 import pytest
 from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
 
-from icomctl import bandplan, catserver, civ, models
-from icomctl.radio import MAIN, SUB, RadioController
-from icomctl.simulator import SimulatorTransport
+from ic9700ctl import bandplan, catserver, civ, models
+from ic9700ctl.radio import MAIN, SUB, RadioController
+from ic9700ctl.simulator import SimulatorTransport
 
 app = QCoreApplication.instance() or QCoreApplication([])
 
@@ -145,26 +145,54 @@ def test_refused_reads_stop_until_mode_changes(ic9700, monkeypatch):
     assert width not in rc._refused
 
 
-def test_9700_sub_band_tunes_while_selected(ic9700):
-    """The IC-9700's 25/26 mean selected/other band. With SUB selected, tuning SUB must
-    reach the SUB band (it used to go to MAIN, and 439 MHz on 2 m was refused)."""
+def test_9700_both_bands_read_at_connect(ic9700):
+    """The unselected band is read once at connect by selecting it briefly, then put back."""
     rc, sim, _ = ic9700
-    rc.select_receiver(SUB)
-    rc.set_freq(SUB, 439_000_200)
+    sim.freq[SUB] = 433_500_000                # pretend the radio's SUB was elsewhere
+    rc.disconnect_radio()
+    rc.connect_radio(sim, sim.addr)
+    _spin(2500)
+    assert rc.freq == sim.freq == [144_174_000, 433_500_000]
+    assert sim.selected == MAIN and rc.selected == MAIN    # selection put back
+
+
+def test_9700_sub_band_tunes_and_stays(ic9700):
+    """What failed on the radio on 2026-12-09: tuning SUB must reach the SUB band, and the
+    readouts must not swap or jump. The program only ever sends 25/26 00 (selected band):
+    the IC-9700's 01 is the selected band's VFO B and is refused here as on the radio."""
+    rc, sim, _ = ic9700
+    _spin(1500)
+    rc.set_freq(SUB, 439_000_200)              # SUB not selected: the program selects it first
     rc.set_mode(SUB, "FM")
-    _spin(400)
-    assert sim.selected == SUB
+    _spin(500)
+    assert sim.selected == SUB and rc.selected == SUB
     assert sim.freq == [144_174_000, 439_000_200]
     assert sim.mode[SUB] == civ.MODE_CODES["FM"]
-    rc.set_freq(MAIN, 145_500_000)            # the other band, while SUB stays selected
-    _spin(1500)                               # polls run: readouts must not swap
-    assert sim.freq == [145_500_000, 439_000_200]
-    assert rc.freq == [145_500_000, 439_000_200]
-    rc.select_receiver(MAIN)
+    rc.set_freq(MAIN, 145_500_000)             # and back to MAIN
+    _spin(2000)                                # polls run: readouts must not swap
+    assert sim.selected == MAIN
+    assert sim.freq == rc.freq == [145_500_000, 439_000_200]
+    assert rc.mode[SUB] == "FM"
+    assert not _refused(rc, b"\x25") and not _refused(rc, b"\x26")
+
+
+def test_9700_band_taken_by_other_side_exchanges(ic9700):
+    """MAIN to 70 cm while SUB is on 70 cm: exchange the bands (07 B0), as the radio does."""
+    rc, sim, _ = ic9700
     _spin(1500)
-    assert rc.freq == [145_500_000, 439_000_200]
+    rc.set_freq(MAIN, 435_000_000)
+    _spin(1500)
+    assert sim.freq == rc.freq == [435_000_000, 144_174_000]
     assert not _refused(rc, b"\x25")
 
+
+def test_9700_follows_band_selected_on_the_radio(ic9700):
+    rc, sim, _ = ic9700
+    _spin(1500)
+    sim.selected = SUB                         # MAIN/SUB key pressed on the radio
+    sim.freq[SUB] = 432_300_000                # and SUB tuned there
+    _spin(2000)
+    assert rc.selected == SUB and rc.freq == [144_174_000, 432_300_000]
 
 def test_9700_transmit_audio_menu(ic9700):
     rc, sim, _ = ic9700
