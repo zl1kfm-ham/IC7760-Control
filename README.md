@@ -21,7 +21,7 @@ How the IC-9700 differs from the IC-7760. These details come from wfview's IC-97
 - Bands are 2 m, 70 cm and 23 cm, and DV and DD modes are added. Power is shown as 100 / 75 / 10 W per band.
 - **The receive controls (AF, RF, SQL, NB, NR, preamp, ATT, width and so on) work on the selected band only.** The IC-9700 has no
   per-receiver commands, so the other receiver's controls are greyed out until you click its frequency display.
-- **One scope.** It shows the selected band, and the other scope panel says so.
+- **One scope.** The window shows one full-width scope for the selected band. Click the MAIN or SUB frequency display to switch it.
 - SUB is always on, so there's no SUB RX switch. There is also no ΔTX and no ATU, and RIT goes up to ±999 Hz.
 - PC mic / PC audio uses the IC-9700's own DATA OFF MOD and DATA MOD menu items.
 - CI-V address A2 (the IC-7760 is B2). The CAT ports for WSJT-X etc. default to 4534 (MAIN) and 4535 (SUB), so they don't clash with

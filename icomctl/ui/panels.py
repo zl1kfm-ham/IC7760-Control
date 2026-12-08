@@ -69,6 +69,7 @@ class ScopePanel(QWidget):
     def __init__(self, rx: int, title: str, color: QColor, radio: RadioController) -> None:
         super().__init__()
         self.rx, self.radio = rx, radio
+        self._settings_rx = rx      # display settings stay with the panel, whichever band it shows
         self.settings = QSettings()
         self.view = SpectrumWaterfall(title, color)
 
@@ -119,13 +120,23 @@ class ScopePanel(QWidget):
 
         # radio settings
         self.mode.currentIndexChanged.connect(self._mode_changed)
-        self.span.currentIndexChanged.connect(lambda _i: radio.set_scope(rx, "span", self.span.currentData()))
-        self.edge.currentIndexChanged.connect(lambda _i: radio.set_scope(rx, "edge", self.edge.currentData()))
-        self.ref.valueChanged.connect(lambda v: radio.set_scope(rx, "ref", v))
-        self.speed.currentIndexChanged.connect(lambda _i: radio.set_scope(rx, "speed", self.speed.currentData()))
-        self.hold.toggled.connect(lambda on: radio.set_scope(rx, "hold", on))
+        # self.rx, not rx: on a one-scope radio (IC-9700) the panel follows the selected band
+        self.span.currentIndexChanged.connect(lambda _i: radio.set_scope(self.rx, "span", self.span.currentData()))
+        self.edge.currentIndexChanged.connect(lambda _i: radio.set_scope(self.rx, "edge", self.edge.currentData()))
+        self.ref.valueChanged.connect(lambda v: radio.set_scope(self.rx, "ref", v))
+        self.speed.currentIndexChanged.connect(lambda _i: radio.set_scope(self.rx, "speed", self.speed.currentData()))
+        self.hold.toggled.connect(lambda on: radio.set_scope(self.rx, "hold", on))
         radio.scopeSettingChanged.connect(self._from_radio)
         self._update_mode_widgets()
+
+    def set_receiver(self, rx: int, title: str, color: QColor) -> None:
+        """One-scope radios: point this panel at the other band (its sweep starts afresh)."""
+        if rx == self.rx:
+            return
+        self.rx = rx
+        self.view.title, self.view.color = title, color
+        self.view.clear()
+        self.radio.read_scope_settings()   # that band's span, ref, speed... into the toolbar
 
     def _apply_display(self, *_a) -> None:
         v = self.view
@@ -134,7 +145,7 @@ class ScopePanel(QWidget):
         v.floor = self.floor.value()
         v.ref = v.floor + self.range.value()
         v.update()
-        k = f"scope{self.rx}/"
+        k = f"scope{self._settings_rx}/"
         for name, val in (("avg", self.avg.currentText()), ("colors", self.colors.currentText()),
                           ("floor", self.floor.value()), ("range", self.range.value())):
             self.settings.setValue(k + name, val)

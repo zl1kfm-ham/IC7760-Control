@@ -90,8 +90,9 @@ class MainWindow(QMainWindow):
         self.scope_panels = [ScopePanel(MAIN, "MAIN", ACCENT, self.radio),
                              ScopePanel(SUB, "SUB", SUB_ACCENT, self.radio)]
         self.scope = [p.view for p in self.scope_panels]
-        for rx, sc in enumerate(self.scope):
-            sc.tuneRequested.connect(lambda hz, rx=rx: (self.set_active_rx(rx), self.radio.set_freq(rx, hz)))
+        for p in self.scope_panels:
+            # p.rx: on a one-scope radio the MAIN panel shows whichever band is selected
+            p.view.tuneRequested.connect(lambda hz, p=p: (self.set_active_rx(p.rx), self.radio.set_freq(p.rx, hz)))
         # receiver strips
         self.strips = [ReceiverStrip(MAIN, self.radio), ReceiverStrip(SUB, self.radio)]
         # PC audio + audio scope (FFT + oscilloscope of the receive audio)
@@ -176,8 +177,8 @@ class MainWindow(QMainWindow):
         r.filterWidthChanged.connect(self._on_width)
         r.meterChanged.connect(self._on_meter)
         r.levelChanged.connect(self._on_level)
-        r.scopeFrame.connect(lambda rx, lo, hi, a: self.scope[rx].push(lo, hi, a, r.scope_center.get(rx, False))
-                             if rx in (0, 1) else None)
+        r.scopeFrame.connect(lambda rx, lo, hi, a: self._scope_view(rx).push(lo, hi, a, r.scope_center.get(rx, False))
+                             if self._scope_view(rx) is not None else None)
         r.txChanged.connect(self._on_tx)
         r.splitChanged.connect(lambda on: _quiet(self.split_btn, lambda: self.split_btn.setChecked(on)))
         r.ritChanged.connect(self._on_rit)
@@ -303,6 +304,7 @@ class MainWindow(QMainWindow):
         self.splitDockWidget(d["SUB VFO"], d["Sub - S"], Qt.Horizontal)
         self.addDockWidget(T, d["MAIN scope"], Qt.Vertical)
         self.splitDockWidget(d["MAIN scope"], d["SUB scope"], Qt.Horizontal)
+        self._single_scope_layout()
         self.addDockWidget(T, d["Audio scope"], Qt.Vertical)   # full-width row under the scopes
 
         if side is None:
@@ -332,6 +334,7 @@ class MainWindow(QMainWindow):
             d["MAIN receiver"].raise_(); d["Band"].raise_()
         for name in ("MAIN VFO", "SUB VFO", "MAIN scope", "SUB scope") + self.CONTROL_DOCKS:
             d[name].show()
+        self._single_scope_layout()
         d["Audio scope"].setVisible(visible["Audio scope"])
         for name in ("Main - S", "Sub - S"):         # S-meters: shown by default, else as they were
             d[name].setVisible(True if first_time else visible[name])
@@ -455,11 +458,22 @@ class MainWindow(QMainWindow):
         sw = 200          # each S-meter beside its frequency display
         self.resizeDocks([d["Main - S"], d["MAIN VFO"], d["SUB VFO"], d["Sub - S"]],
                          [sw, (disp - 2 * sw) // 2, (disp - 2 * sw) // 2, sw], Qt.Horizontal)
-        self.resizeDocks([d["MAIN scope"], d["SUB scope"]], [disp // 2, disp // 2], Qt.Horizontal)
+        if self.model.dual_scope:
+            self.resizeDocks([d["MAIN scope"], d["SUB scope"]], [disp // 2, disp // 2], Qt.Horizontal)
         scope_h = int(H * (0.62 if self.panel_pos in ("left", "right") else 0.42))
         vfo_h = (120 + (34 if self.mode_buttons in ("vfo", "both") else 0)
                  + (30 if self.band_buttons in ("vfo", "both") else 0))
         self.resizeDocks([d["MAIN VFO"], d["MAIN scope"]], [vfo_h, max(250, scope_h)], Qt.Vertical)
+
+    def _single_scope_layout(self) -> None:
+        """One-scope radios (IC-9700): a single full-width "Scope" panel that shows the
+        selected band; the SUB scope panel is hidden and left out of the View menu."""
+        if self.model.dual_scope:
+            return
+        d = self.docks
+        d["MAIN scope"].setWindowTitle("Scope")
+        d["SUB scope"].hide()
+        d["SUB scope"].toggleViewAction().setVisible(False)
 
     def _balance_side_columns(self) -> None:
         d = self.docks
@@ -657,6 +671,7 @@ class MainWindow(QMainWindow):
         if geo is not None:
             self.restoreGeometry(geo)
         self._restored = state is not None and bool(self.restoreState(state, LAYOUT_VERSION))
+        self._single_scope_layout()   # a layout saved by 0.9.0 test builds still had two
         self.apply_mode_buttons()     # the saved layout may not match the current choice
         if self.settings.value("ui/locked", False) in (True, "true"):
             self._lock_action.setChecked(True)
@@ -883,12 +898,12 @@ class MainWindow(QMainWindow):
         self._sync_mode_buttons()
         if hasattr(self, "band_bar"):
             self.band_bar.show_freq(self.radio.freq[rx])
-        if not self.model.dual_scope and hasattr(self, "scope"):
-            # one scope on the radio: it follows the selected band, the other panel says so
-            other = self.scope[1 - rx]
-            other.clear(f"The {self.model.key} has one scope, showing the selected band.\n"
-                        f"Click the {'MAIN' if rx else 'SUB'} frequency display to see it here.")
-            self.scope[rx].idle_text = ""
+        if not self.model.dual_scope and hasattr(self, "scope_panels"):
+            # one scope on the radio: one panel, showing the selected band
+            self.scope_panels[MAIN].set_receiver(rx, "MAIN" if rx == MAIN else "SUB",
+                                                 ACCENT if rx == MAIN else SUB_ACCENT)
+            self.scope[MAIN].set_rx_freq(self.radio.freq[rx])
+            self._update_passband(rx)
         if not self.model.cmd29 and hasattr(self, "strips"):
             # IC-9700: receive controls only reach the selected band
             for i, s in enumerate(self.strips):
@@ -1124,7 +1139,8 @@ class MainWindow(QMainWindow):
             self.vfo[rx].set_freq(hz)
             if rx == self.active_rx:
                 self.band_bar.show_freq(hz)
-            self.scope[rx].set_rx_freq(hz)
+            if self._scope_view(rx) is not None:
+                self._scope_view(rx).set_rx_freq(hz)
             self.meters["S" if rx == MAIN else "S-SUB"].freq_hz = hz   # S9 reference: 30 MHz up differs
 
     def _on_level(self, name: str, value: int) -> None:
@@ -1176,7 +1192,18 @@ class MainWindow(QMainWindow):
         width = r.width[rx] or default_width(r.mode[rx], r.filter[rx])
         if r.mode[rx] == "FM":
             width = default_width("FM", r.filter[rx])
-        self.scope[rx].set_passband(*passband(r.mode[rx], width))
+        view = self._scope_view(rx)
+        if view is not None:
+            view.set_passband(*passband(r.mode[rx], width))
+
+    def _scope_view(self, rx: int):
+        """The spectrum showing this receiver, or None (one-scope radio, other band selected)."""
+        if rx not in (MAIN, SUB):
+            return None
+        if self.model.dual_scope:
+            return self.scope[rx]
+        p = self.scope_panels[MAIN]
+        return p.view if p.rx == rx else None
 
     def _on_rit(self, name: str, value: int) -> None:
         if name == "RIT":
