@@ -42,6 +42,9 @@ class RadioModel:
     menu_data_mod: bytes
     mod_values: dict             # "MIC" / "USB" / "LAN" -> value for those menu items
     rit_max: int = 9999          # RIT offset limit, Hz
+    # 25/26 frequency and mode: False = 00 MAIN / 01 SUB (IC-7760);
+    # True = 00 the selected band / 01 the other band (IC-9700)
+    sel_unsel: bool = False
     sim_freqs: tuple = field(default=(14_074_000, 7_074_000))
 
     @property
@@ -129,6 +132,7 @@ IC9700 = RadioModel(
     menu_data_off_mod=b"\x01\x15", menu_data_mod=b"\x01\x16",
     mod_values={"MIC": 0x00, "USB": 0x03, "LAN": 0x05},
     rit_max=999,
+    sel_unsel=True,
     sim_freqs=(144_174_000, 432_174_000),
 )
 

@@ -101,6 +101,16 @@ class SimulatorTransport(Transport):
                 or (f.cmd == civ.CMD_RIT and b[:1] == b"\x02" and not m.has_dtx)
                 or (f.cmd == civ.CMD_TX and b[:1] == b"\x01" and not m.has_atu))
 
+    def _sel_rx(self, code: int) -> int:
+        """25/26 receiver byte: MAIN/SUB on the IC-7760, selected/other band on the IC-9700."""
+        if self.model.sel_unsel:
+            return self.selected if code == 0 else 1 - self.selected
+        return code
+
+    def _band(self, hz: int) -> int:
+        """Which coverage range (band) a frequency is in."""
+        return next((i for i, (lo, hi) in enumerate(self.model.coverage) if lo <= hz <= hi), -1)
+
     def _handle(self, f: civ.Frame) -> None:
         b = f.body
         s = self.selected
@@ -146,17 +156,20 @@ class SimulatorTransport(Transport):
                         self.sub_rx = b[0] == 0xC1
                     self._ok()
             elif f.cmd == civ.CMD_SEL_FREQ and b:
-                rx = b[0]
+                rx = self._sel_rx(b[0])
                 if len(b) >= 6:
-                    self.freq[rx] = civ.bcd_to_freq(b[1:6]); self._ok()
+                    hz = civ.bcd_to_freq(b[1:6])
+                    if self.model.sel_unsel and self._band(hz) == self._band(self.freq[1 - rx]):
+                        return self._reply(civ.NG)    # IC-9700: MAIN and SUB can't share a band
+                    self.freq[rx] = hz; self._ok()
                 else:
-                    self._reply(f.cmd, rx, civ.freq_to_bcd(self.freq[rx]))
+                    self._reply(f.cmd, b[0], civ.freq_to_bcd(self.freq[rx]))
             elif f.cmd == civ.CMD_SEL_MODE and b:
-                rx = b[0]
+                rx = self._sel_rx(b[0])
                 if len(b) >= 4:
                     self.mode[rx], self.data[rx], self.filt[rx] = b[1], b[2], b[3]; self._ok()
                 else:
-                    self._reply(f.cmd, rx, self.mode[rx], self.data[rx], self.filt[rx])
+                    self._reply(f.cmd, b[0], self.mode[rx], self.data[rx], self.filt[rx])
             elif f.cmd == civ.CMD_LEVEL and b:
                 if len(b) >= 3:
                     self.levels[b[0]] = civ.bcd_be_to_int(b[1:3]); self._ok()

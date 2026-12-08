@@ -152,6 +152,7 @@ class RadioController(QObject):
         # PBT in FM on the IC-9700: after 3 refusals they are not polled again until the mode
         # or the selected band changes
         self._refused: dict[tuple, int] = {}
+        self._radio_sel = MAIN
         self.log.connect(lambda m: log.info("%s", m))
 
         self._poll = QTimer(self)
@@ -175,6 +176,7 @@ class RadioController(QObject):
         self._rx_meters_ok = self.model.cmd29
         self._rx_meter_fails = 0
         self._refused.clear()
+        self._radio_sel = self.selected   # MAIN/SUB as the radio has it (vs. what we asked for)
         if not self.model.sub_onoff:
             self.sub_rx = True             # IC-9700: MAIN and SUB bands are always both on
         transport.on_data = self._rx_bytes.emit
@@ -265,8 +267,16 @@ class RadioController(QObject):
 
     # ------------------------------------------------------------ sending
     def _write_cmd(self, c: Command) -> None:
-        if self.transport:
-            self.transport.write(civ.encode(self.radio_addr, c.cmd, *c.payload, ctrl=self.ctrl_addr))
+        if not self.transport:
+            return
+        payload = c.payload
+        if c.cmd == civ.CMD_VFO and payload and payload[0] in (0xD0, 0xD1):
+            self._radio_sel = payload[0] - 0xD0       # the band the radio has selected from now on
+        elif self.model.sel_unsel and c.cmd in (civ.CMD_SEL_FREQ, civ.CMD_SEL_MODE) and payload:
+            # IC-9700: 25/26 take 00 = selected band, 01 = the other band, not MAIN/SUB.
+            # Translated here, when it is sent, so a MAIN/SUB switch queued before it counts.
+            payload = (0x00 if payload[0] == self._radio_sel else 0x01,) + tuple(payload[1:])
+        self.transport.write(civ.encode(self.radio_addr, c.cmd, *payload, ctrl=self.ctrl_addr))
 
     def send(self, cmd: int, *payload, key=None, prio: int = PRIO_SET) -> None:
         """Queue a set command (see scheduler.py for ordering/coalescing rules)."""
@@ -555,6 +565,15 @@ class RadioController(QObject):
             if f.src != self.radio_addr:
                 continue
             c = self.sched.in_flight
+            if self.model.sel_unsel and f.cmd in (civ.CMD_SEL_FREQ, civ.CMD_SEL_MODE) and f.body:
+                # IC-9700: 00 = selected band, 01 = the other one. Turn it into MAIN/SUB (before
+                # the scheduler matches it to its read): from the read that asked, which knows
+                # which band it meant, else from the radio's current selection
+                if c is not None and c.is_read and c.cmd == f.cmd and c.payload:
+                    rx = c.payload[0]
+                else:
+                    rx = self._radio_sel if f.body[0] == 0 else 1 - self._radio_sel
+                f = civ.Frame(f.dst, f.src, f.cmd, bytes([rx]) + f.body[1:])
             if not self.sched.on_frame(f):
                 continue          # stale poll reply superseded by a newer user change
             if (c is not None and c.cmd == civ.CMD_RX and f.cmd != civ.CMD_RX
@@ -591,6 +610,8 @@ class RadioController(QObject):
             # no command 29: a plain receive-function reply is for the selected band
             self._rx_reply(self.selected, f.cmd, b)
         elif f.cmd == civ.CMD_VFO and len(b) >= 2:
+            if b[0] == 0xD2 and b[1] in (MAIN, SUB):
+                self._radio_sel = b[1]
             if b[0] == 0xD2 and b[1] in (MAIN, SUB) and b[1] != self.selected:
                 self.selected = b[1]
                 log.info("radio reports %s selected", "SUB" if b[1] else "MAIN")

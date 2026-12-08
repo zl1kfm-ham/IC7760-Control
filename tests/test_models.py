@@ -145,6 +145,27 @@ def test_refused_reads_stop_until_mode_changes(ic9700, monkeypatch):
     assert width not in rc._refused
 
 
+def test_9700_sub_band_tunes_while_selected(ic9700):
+    """The IC-9700's 25/26 mean selected/other band. With SUB selected, tuning SUB must
+    reach the SUB band (it used to go to MAIN, and 439 MHz on 2 m was refused)."""
+    rc, sim, _ = ic9700
+    rc.select_receiver(SUB)
+    rc.set_freq(SUB, 439_000_200)
+    rc.set_mode(SUB, "FM")
+    _spin(400)
+    assert sim.selected == SUB
+    assert sim.freq == [144_174_000, 439_000_200]
+    assert sim.mode[SUB] == civ.MODE_CODES["FM"]
+    rc.set_freq(MAIN, 145_500_000)            # the other band, while SUB stays selected
+    _spin(1500)                               # polls run: readouts must not swap
+    assert sim.freq == [145_500_000, 439_000_200]
+    assert rc.freq == [145_500_000, 439_000_200]
+    rc.select_receiver(MAIN)
+    _spin(1500)
+    assert rc.freq == [145_500_000, 439_000_200]
+    assert not _refused(rc, b"\x25")
+
+
 def test_9700_transmit_audio_menu(ic9700):
     rc, sim, _ = ic9700
     seen = []
