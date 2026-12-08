@@ -148,6 +148,10 @@ class RadioController(QObject):
         self.levelChanged.connect(self.level_values.__setitem__)
         self.splitChanged.connect(lambda on: setattr(self, "split", on))
         self._problem_counts: dict[bytes, int] = {}
+        # reads the radio keeps refusing (NG) in the current mode, e.g. filter width or twin
+        # PBT in FM on the IC-9700: after 3 refusals they are not polled again until the mode
+        # or the selected band changes
+        self._refused: dict[tuple, int] = {}
         self.log.connect(lambda m: log.info("%s", m))
 
         self._poll = QTimer(self)
@@ -170,6 +174,7 @@ class RadioController(QObject):
         # without command 29 there is one S-meter: the selected receiver's
         self._rx_meters_ok = self.model.cmd29
         self._rx_meter_fails = 0
+        self._refused.clear()
         if not self.model.sub_onoff:
             self.sub_rx = True             # IC-9700: MAIN and SUB bands are always both on
         transport.on_data = self._rx_bytes.emit
@@ -227,6 +232,14 @@ class RadioController(QObject):
                 log.warning("radio won't read S-meters per receiver; using one S-meter "
                             "for the selected receiver")
                 self.log.emit("This radio reads one S-meter (the selected receiver)")
+        if what.startswith("rejected"):
+            if c.is_read:
+                k = (c.cmd, c.payload)
+                self._refused[k] = self._refused.get(k, 0) + 1
+            else:
+                # only commands the user sent are worth a status message; refused
+                # background reads are logged and then no longer polled
+                self.log.emit("Radio rejected a command (NG)")
         self._log_problem(what, c)
 
     # -- global (not per-receiver) functions: ATU, VOX, compressor, monitor, break-in, keyer...
@@ -263,7 +276,7 @@ class RadioController(QObject):
         self.sched.pump()
 
     def read(self, cmd: int, *payload, key=None, prio: int = PRIO_POLL) -> None:
-        if not self.transport:
+        if not self.transport or self._refused.get((cmd, payload), 0) >= 3:
             return
         self.sched.submit_read(cmd, *payload, key=key, prio=prio)
 
@@ -390,6 +403,8 @@ class RadioController(QObject):
     def select_receiver(self, rx: int) -> None:
         """Make MAIN (07 D0) or SUB (07 D1) the operating band; read back with 07 D2."""
         self.selected = rx
+        if not self.model.cmd29:
+            self._refused.clear()         # plain reads now reach the other band, in its own mode
         self.send(civ.CMD_VFO, 0xD0 + rx, key="vfo-select")
         if not self.model.dual_scope:
             self._scope_follow(rx)
@@ -582,6 +597,7 @@ class RadioController(QObject):
                 if not self.model.dual_scope:
                     self._scope_follow(b[1])
                 if not self.model.cmd29:          # controls now act on the other band: read it
+                    self._refused.clear()
                     for name in RX_FUNCS:
                         self.read_rx(b[1], name, prio=PRIO_READ)
                 self.selectedChanged.emit(b[1])
@@ -632,8 +648,6 @@ class RadioController(QObject):
             self.splitChanged.emit(bool(b[0]))
         elif f.cmd == civ.CMD_SCOPE and b and b[0] == civ.SCOPE_WAVE:
             self._scope_packet(b[1:])
-        elif f.cmd == civ.NG:
-            self.log.emit("Radio rejected a command (NG)")
 
     def _update_freq(self, rx: int, hz: int) -> None:
         if rx in (0, 1) and hz != self.freq[rx]:
@@ -646,6 +660,8 @@ class RadioController(QObject):
             return
         d = self.data[rx] if data is None else data
         if (name, filt, d) != (self.mode[rx], self.filter[rx], self.data[rx]):
+            if name != self.mode[rx]:
+                self._refused.clear()     # e.g. FM -> USB: filter width and PBT work again
             self.mode[rx], self.filter[rx], self.data[rx] = name, filt, d
             self.modeChanged.emit(rx, name, filt, d)
 

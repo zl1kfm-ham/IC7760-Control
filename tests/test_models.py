@@ -123,6 +123,28 @@ def test_9700_scope_single_and_follows_selected_band(ic9700):
     assert frames[-1][1] < sim.freq[SUB] < frames[-1][2]
 
 
+def test_refused_reads_stop_until_mode_changes(ic9700, monkeypatch):
+    """The real IC-9700 in FM refuses filter width (1A 03) and twin PBT (14 07/08):
+    after 3 refusals they are no longer polled, and polling resumes on a mode change."""
+    rc, sim, _ = ic9700
+    orig = SimulatorTransport._missing
+
+    def missing(self, f):
+        b = f.body
+        return orig(self, f) or (f.cmd == civ.CMD_EXT and b[:1] == b"\x03") or (
+            f.cmd == civ.CMD_LEVEL and b[:1] in (b"\x07", b"\x08"))
+    monkeypatch.setattr(SimulatorTransport, "_missing", missing)
+    msgs = []
+    rc.log.connect(msgs.append)
+    _spin(5000)
+    width = (civ.CMD_EXT, (civ.EXT_FILTER_WIDTH,))
+    assert rc._refused.get(width) == 3
+    assert not any("rejected" in m for m in msgs)      # background reads: no status spam
+    new = "CW" if rc.mode[MAIN] != "CW" else "USB"
+    rc._update_mode(MAIN, civ.MODE_CODES[new], 1)     # mode changes: try again
+    assert width not in rc._refused
+
+
 def test_9700_transmit_audio_menu(ic9700):
     rc, sim, _ = ic9700
     seen = []
