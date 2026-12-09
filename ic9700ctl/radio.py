@@ -106,6 +106,8 @@ class RadioController(QObject):
     dataOffModChanged = Signal(int)           # DATA OFF MOD value read from the radio
     dataModChanged = Signal(int)              # DATA MOD value read from the radio
     memoryChannel = Signal(object)            # radio_memory.RadioMemory read from the radio (1A 00)
+    memModeChanged = Signal(int, bool, int)   # rx, memory mode?, channel (0 = not known)
+    scopeStatus = Signal(int, str)            # rx, "" or a reason the scope has no sweep
     aboutToDisconnect = Signal()              # last chance to queue "put it back" commands
 
     _rx_bytes = Signal(bytes)                 # thread -> Qt marshalling
@@ -156,6 +158,10 @@ class RadioController(QObject):
         self._radio_sel = MAIN
         self._sel_pending = 0       # IC-9700: our MAIN/SUB switches queued but not yet sent
         self._other_synced = False  # IC-9700: unselected band read once after connecting
+        self.mem_mode = [False, False]          # VFO / memory mode per band, as set from here
+        self.mem_channel = [0, 0]
+        self.mem_cache: dict = {}               # (bank, channel) -> RadioMemory read from the radio
+        self._scope_oor = [False, False]
         self._band_conflicts = 0
         self.halted = False   # connected to a different model than this window's: send nothing
         self.log.connect(lambda m: log.info("%s", m))
@@ -184,6 +190,8 @@ class RadioController(QObject):
         self._radio_sel = self.selected   # MAIN/SUB as the radio has it (vs. what we asked for)
         self._sel_pending = 0
         self._other_synced = False
+        self.mem_cache.clear()
+        self._scope_oor = [False, False]
         self.halted = False
         if not self.model.sub_onoff:
             self.sub_rx = True             # IC-9700: MAIN and SUB bands are always both on
@@ -283,7 +291,7 @@ class RadioController(QObject):
             if self.model.sel_unsel and self._sel_pending:
                 self._sel_pending -= 1
         elif (self.model.sel_unsel and isinstance(c.key, tuple) and len(c.key) == 2
-              and c.key[0] in ("freq", "mode", "data") and c.key[1] != self._radio_sel):
+              and c.key[0] in ("freq", "mode", "data", "vfomem") and c.key[1] != self._radio_sel):
             # IC-9700: 03-06 and 1A 06 act on the selected band. The band was selected first
             # (see _select_for_change); if it somehow isn't, don't touch the wrong band.
             log.warning("not sent: %s for the unselected band", c.key[0])
@@ -462,7 +470,7 @@ class RadioController(QObject):
         if not self.model.dual_scope:
             self._scope_follow(rx)
         self.read(civ.CMD_VFO, 0xD2, key="vfo-select", prio=PRIO_READ)
-        log.info("select %s", "SUB" if rx else "MAIN")
+        log.info("select %s (scope so far: %s)", "SUB" if rx else "MAIN", self.scope_stats)
 
     def set_sub_rx(self, on: bool) -> None:
         """SUB receiver on/off (dual watch): 07 C1 on, 07 C0 off, read with 07 C2."""
@@ -485,6 +493,33 @@ class RadioController(QObject):
         # as separate ints, so the scheduler matches the reply on its 00 sub-command
         self.read(civ.CMD_EXT, *radio_memory.read_payload(bank, channel), key=("rmem", bank, channel),
                   prio=prio)
+
+    def memory_bank(self, rx: int) -> int | None:
+        """The memory bank (1 = 2 m, 2 = 70 cm, 3 = 23 cm) of the band this receiver is on."""
+        return radio_memory.band_of(self.freq[rx])
+
+    def set_vfo_mode(self, rx: int) -> None:
+        """07: VFO mode on this receiver's band (selected first)."""
+        self._select_for_change(rx)
+        self.send(civ.CMD_VFO, key=("vfomem", rx))
+        self.mem_mode[rx] = False
+        self.memModeChanged.emit(rx, False, self.mem_channel[rx])
+        log.info("%s: VFO mode", "SUB" if rx else "MAIN")
+        self._read_selected_band(rx, prio=PRIO_READ)
+
+    def set_memory_channel(self, rx: int, channel: int | None = None) -> None:
+        """08 [channel]: memory mode on this receiver's band, on a channel if given
+        (channels 1-99 of the band the receiver is on)."""
+        self._select_for_change(rx)
+        if channel:
+            self.send(civ.CMD_MEM, civ.int_to_bcd_be(channel, 2), key=("vfomem", rx))
+            self.mem_channel[rx] = channel
+        else:
+            self.send(civ.CMD_MEM, key=("vfomem", rx))
+        self.mem_mode[rx] = True
+        self.memModeChanged.emit(rx, True, self.mem_channel[rx])
+        log.info("%s: memory mode%s", "SUB" if rx else "MAIN", f", channel {channel}" if channel else "")
+        self._read_selected_band(rx, prio=PRIO_READ)
 
     def write_memory_channel(self, m) -> None:
         """Write (or clear, if m.empty) one channel, then read it back to show what the radio kept."""
@@ -744,6 +779,7 @@ class RadioController(QObject):
         elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x00:
             m = radio_memory.decode(b[1:])
             if m is not None:
+                self.mem_cache[(m.bank, m.channel)] = m
                 self.memoryChannel.emit(m)
         elif f.cmd == civ.CMD_EXT and len(b) >= 3 and b[0] == 0x06 and self.model.sel_unsel:
             # 1A 06 <data> <filter>: DATA mode of the selected band
@@ -895,6 +931,9 @@ class RadioController(QObject):
             f1 = civ.bcd_to_freq(data[1:6])
             f2 = civ.bcd_to_freq(data[6:11])
             lo, hi = (f1 - f2, f1 + f2) if mode == 0 else (f1, f2)
+            oor = len(data) > 11 and data[11] == 0x01
+            if not self.model.dual_scope:
+                self._set_scope_oor(self.selected, oor)
             self._scope_buf[rx] = {"lo": lo, "hi": hi, "center": mode == 0, "max": seqmax, "next": 2,
                                    "parts": [data[12:]] if seqmax == 1 else []}
             if seqmax == 1:
@@ -913,6 +952,16 @@ class RadioController(QObject):
         if seq == seqmax:
             self._emit_scope(rx)
 
+    def _set_scope_oor(self, rx: int, oor: bool) -> None:
+        """Fixed-edge scope with the frequency outside the edges: the radio sends no sweep."""
+        if oor != self._scope_oor[rx]:
+            self._scope_oor[rx] = oor
+            if oor:
+                log.info("scope (%s): out of range - frequency outside the fixed scope edges",
+                         "SUB" if rx else "MAIN")
+            self.scopeStatus.emit(rx, "OUT OF RANGE: frequency outside the scope's fixed edges "
+                                      "(use Center mode)" if oor else "")
+
     def _emit_scope(self, rx: int) -> None:
         buf = self._scope_buf.pop(rx, None)
         if not buf:
@@ -921,14 +970,23 @@ class RadioController(QObject):
         if not arr.size:
             return
         if arr.max() > self.model.scope_amp_max:
-            # amplitudes run 0-200 (IC-7760) / 0-160 (IC-9700); above that the frame was misparsed
-            self.scope_stats["bad"] += 1
-            return
+            # IC-9700 amplitudes are nominally 0-160; a strong signal or a high noise floor can
+            # go above that. Dropping those sweeps blanked the whole scope on one band, so
+            # clip them instead (counted, and logged once)
+            if not self.scope_stats.get("clipped"):
+                log.info("scope: amplitudes up to %d (above %d): clipping", int(arr.max()),
+                         self.model.scope_amp_max)
+            self.scope_stats["clipped"] = self.scope_stats.get("clipped", 0) + 1
+            arr = np.minimum(arr, self.model.scope_amp_max)
         if not self.model.dual_scope:
             rx = self.selected        # one scope, showing the selected band (27 12 follows it)
         if self._scope_len.get(rx) not in (None, arr.size):
             self.scope_stats["resized"] += 1
         self._scope_len[rx] = arr.size
         self.scope_stats["ok"] += 1
+        side = "SUB" if rx else "MAIN"
+        self.scope_stats[side] = self.scope_stats.get(side, 0) + 1
+        if self._scope_oor[rx]:
+            self._set_scope_oor(rx, False)
         self.scope_center[rx] = buf["center"]
         self.scopeFrame.emit(rx, buf["lo"], buf["hi"], arr)

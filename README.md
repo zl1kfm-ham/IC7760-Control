@@ -27,6 +27,10 @@ either one on the *Select Components* page.
     write only the changed ones back, and each written channel is read back to confirm. It edits name,
     frequency, mode, DATA, filter, duplex/offset, tone/TSQL/DTCS and the D-STAR UR/R1/R2 calls, with CSV
     export and import. Satellite memories and the scan-edge/call channels aren't covered.
+  - **VFO / MEM** in each receiver's panel (CI-V `07` / `08 <channel>`, on that receiver's band), with
+    ◀ ▶ to step through the programmed channels. The **Memories** panel lists the radio's channels for
+    the active receiver's band; double-click one to recall it.
+  - MAIN and SUB can't be on the same band: the radio itself doesn't allow it.
 - Each program's **Radio** menu can open the other one, and each disconnects without changing anything if
   it finds itself connected to the other radio.
 

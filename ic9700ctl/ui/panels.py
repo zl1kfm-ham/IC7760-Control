@@ -287,6 +287,9 @@ class ReceiverStrip(QWidget):
         # controls flow left-to-right and wrap, so the strip fits a wide bottom row or a
         # narrow side column; each label stays with its control
         flow = FlowLayout(self, margin=6, hspacing=10, vspacing=6)
+        from .radio_mem_panel import VfoMemBar
+        self.vfo_mem = VfoMemBar(rx, radio)        # VFO / memory mode for this receiver's band
+        flow.addWidget(self.vfo_mem)
 
         def add_combo(name, items, label):
             c = _combo(items)

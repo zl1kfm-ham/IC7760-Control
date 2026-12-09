@@ -186,6 +186,21 @@ class SimulatorTransport(Transport):
                 if len(b) > 1:
                     self.filt[s] = b[1]
                 self._ok()
+            elif f.cmd == civ.CMD_VFO and not b:                  # 07: VFO mode
+                self.mem_mode = getattr(self, "mem_mode", [False, False])
+                self.mem_mode[s] = False; self._ok()
+            elif f.cmd == civ.CMD_MEM:                            # 08 [channel]: memory mode
+                self.mem_mode = getattr(self, "mem_mode", [False, False])
+                self.mem_mode[s] = True
+                if len(b) >= 2:
+                    from . import radio_memory as rm
+                    bank = rm.band_of(self.freq[s])
+                    rec = self.mem_channels.get((bank, civ.bcd_be_to_int(b[:2])))
+                    if rec:
+                        m = rm.decode(rec)
+                        self.freq[s], self.mode[s] = m.freq, civ.MODE_CODES[m.mode]
+                        self.filt[s], self.data[s] = m.filter, int(m.data)
+                self._ok()
             elif f.cmd == civ.CMD_VFO and b:
                 if b[0] == 0xD2:
                     self._reply(f.cmd, 0xD2, self.selected)

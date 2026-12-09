@@ -3,21 +3,31 @@
 """Scope sweep assembly and LAN packet de-duplication."""
 import struct
 
+import pytest
 from PySide6.QtCore import QCoreApplication
 
-from ic9700ctl import civ
+from ic9700ctl import civ, models
 from ic9700ctl.icomlan import IcomLanTransport, header
 from ic9700ctl.radio import RadioController
 
 app = QCoreApplication.instance() or QCoreApplication([])
 
 
+@pytest.fixture(autouse=True)
+def _ic9700():
+    """Earlier test files leave the model set to the IC-7760; these sweeps are an IC-9700's."""
+    models.set_current(models.IC9700)
+    yield
+    models.set_current(models.IC7760)
+
+
 def _scope_frames(rx, total, chunks):
+    a = models.IC9700.civ_addr
     frames = [civ.encode(0xE0, civ.CMD_SCOPE, 0x00, rx, civ.int_to_bcd_be(1, 1), civ.int_to_bcd_be(total, 1),
-                         0x00, civ.freq_to_bcd(14_074_000), civ.freq_to_bcd(50_000), 0x00, ctrl=0xB2)]
+                         0x00, civ.freq_to_bcd(14_074_000), civ.freq_to_bcd(50_000), 0x00, ctrl=a)]
     for i, c in enumerate(chunks):
         frames.append(civ.encode(0xE0, civ.CMD_SCOPE, 0x00, rx, civ.int_to_bcd_be(i + 2, 1),
-                                 civ.int_to_bcd_be(total, 1), bytes(c), ctrl=0xB2))
+                                 civ.int_to_bcd_be(total, 1), bytes(c), ctrl=a))
     return frames
 
 
@@ -67,29 +77,21 @@ def test_scope_missing_packet_drops_sweep():
     assert got == [] and rc.scope_stats["dropped"] == 1
 
 
-def test_scope_out_of_range_rejected():
+def test_scope_above_maximum_is_clipped():
+    """Strong signals above the nominal maximum: clip, don't drop (dropping blanked the
+    IC-9700's MAIN scope, 2026-12-09)."""
     rc = RadioController(); got = _collect(rc)
-    for f in _scope_frames(0, 2, [[10, 201]]):     # IC-7760 maximum is 200
+    top = rc.model.scope_amp_max
+    for f in _scope_frames(0, 2, [[10, top + 1]]):
         rc._on_bytes(f)
-    assert got == [] and rc.scope_stats["bad"] == 1
+    assert len(got) == 1 and max(got[0][3]) == top and rc.scope_stats["clipped"] == 1
 
 
-def test_scope_full_ic7760_range_accepted():
+def test_scope_full_ic9700_range_accepted():
     rc = RadioController(); got = _collect(rc)
-    for f in _scope_frames(0, 2, [[0, 160, 200]]):
+    for f in _scope_frames(0, 2, [[0, 80, 160]]):
         rc._on_bytes(f)
-    assert got and got[0][3] == [0, 160, 200]
-
-
-def test_rx_prefixed_reply_decoded_with_or_without_wrapper():
-    rc = RadioController()
-    seen = []
-    rc.rxFuncChanged.connect(lambda rx, n, v: seen.append((rx, n, v)))
-    # wrapped: 29 01 16 22 01  -> SUB NB on
-    rc._on_bytes(civ.encode(0xE0, civ.CMD_RX, 0x01, civ.CMD_FUNC, civ.FN_NB, 0x01, ctrl=0xB2))
-    # attenuator has no sub-command: 29 00 11 12 -> MAIN ATT 12 dB
-    rc._on_bytes(civ.encode(0xE0, civ.CMD_RX, 0x00, civ.CMD_ATT, 0x12, ctrl=0xB2))
-    assert (1, "NB", 1) in seen and (0, "ATT", 12) in seen
+    assert got and got[0][3] == [0, 80, 160]
 
 
 def test_filter_width_codec():

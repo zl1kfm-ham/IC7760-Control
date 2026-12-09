@@ -141,8 +141,10 @@ class MainWindow(QMainWindow):
         self._build_meters()
         # phase 4 panels
         docs = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation) or str(Path.home())
-        self.memory_store = MemoryStore(Path(docs) / "memories.json")
-        self.memories_panel = MemoriesPanel(self.memory_store, self.radio, lambda: self.active_rx)
+        # the radio's own memory channels (the PC-side list of 0.9.0 is not used on the IC-9700)
+        from .radio_mem_panel import RadioMemoriesPanel
+        self.memories_panel = RadioMemoriesPanel(self.radio, lambda: self.active_rx,
+                                                 lambda: self.open_radio_memories())
         self.functions_panel = FunctionsPanel(self.radio)
 
         self._build_docks(mbox, self._build_controls())
@@ -177,6 +179,8 @@ class MainWindow(QMainWindow):
         r.filterWidthChanged.connect(self._on_width)
         r.meterChanged.connect(self._on_meter)
         r.levelChanged.connect(self._on_level)
+        r.scopeStatus.connect(lambda rx, text: self._scope_view(rx).clear(text)
+                              if self._scope_view(rx) is not None and text else None)
         r.scopeFrame.connect(lambda rx, lo, hi, a: self._scope_view(rx).push(lo, hi, a, r.scope_center.get(rx, False))
                              if self._scope_view(rx) is not None else None)
         r.txChanged.connect(self._on_tx)
@@ -884,6 +888,12 @@ class MainWindow(QMainWindow):
     def set_active_rx(self, rx: int, send: bool = True) -> None:
         """Make MAIN or SUB the operating band. send=False when the radio told us
         (its MAIN/SUB key was pressed), so we only follow it."""
+        if rx != getattr(self, "active_rx", rx) and self.radio.transport:
+            # for the log: was there receive audio on the band we're leaving? (one LAN audio
+            # stream; an empty audio scope usually means a closed squelch or AF/LAN settings)
+            log.info("leaving %s: rx audio peak %.3f, mode %s, scope %s",
+                     "SUB" if self.active_rx else "MAIN", getattr(self.audio, "rx_peak", 0.0),
+                     self.radio.mode[self.active_rx], self.radio.scope_stats)
         self.active_rx = rx
         for i, v in enumerate(self.vfo):
             v.set_active(i == rx)
@@ -907,6 +917,8 @@ class MainWindow(QMainWindow):
                 s.setToolTip("" if i == rx else
                              f"The {self.model.key} adjusts only the selected band: click this "
                              "receiver's frequency display to select it first")
+        if hasattr(self, "memories_panel"):
+            self.memories_panel.refresh()      # the active receiver's band's channels
         strip = self.docks.get("SUB receiver" if rx else "MAIN receiver")
         if strip is not None and self.tabifiedDockWidgets(strip):
             strip.raise_()           # side layout: show the active receiver's tab

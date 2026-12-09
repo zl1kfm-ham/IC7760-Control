@@ -379,6 +379,10 @@ class AudioEngine(QObject):
             samples = np.interp(np.linspace(0, len(samples) - 1, n), np.arange(len(samples)),
                                 samples).astype(np.float32)
         self.rxAudio.emit(samples, RATE)
+        if len(samples):
+            # recent receive level, for the log (is the radio sending audio at all?)
+            pk = float(np.max(np.abs(samples)))
+            self.rx_peak = max(pk, getattr(self, "rx_peak", 0.0) * 0.995)
         if self._out is not None:
             self.fifo.push(samples)
         if self._dig_out is not None:
