@@ -22,6 +22,11 @@ either one on the *Select Components* page.
     band, the program selects that band first. When it connects, it reads the unselected band once by selecting
     it briefly. MAIN and SUB can't be on the same band; the program says so instead of exchanging them,
     and M⇄S swaps them.
+  - **Memory channels** (Radio > *Memory channels (program the radio)*): reads each band's 99
+    channels from the radio over CI-V (`1A 00`, the same format CHIRP uses). You edit them in a table and
+    write only the changed ones back, and each written channel is read back to confirm. It edits name,
+    frequency, mode, DATA, filter, duplex/offset, tone/TSQL/DTCS and the D-STAR UR/R1/R2 calls, with CSV
+    export and import. Satellite memories and the scan-edge/call channels aren't covered.
 - Each program's **Radio** menu can open the other one, and each disconnects without changing anything if
   it finds itself connected to the other radio.
 

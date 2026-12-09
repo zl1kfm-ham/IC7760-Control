@@ -53,6 +53,17 @@ class SimulatorTransport(Transport):
         self.levels.update({0x0E: 128, 0x15: 100, 0x0C: 120, 0x09: 128, 0x16: 100})
         self.tx_audio_samples = 0
         self.cw_sent: list[str] = []
+        # radio memory channels (1A 00): (bank, channel) -> 67-byte record; a few for the demo
+        self.mem_channels: dict[tuple[int, int], bytes] = {}
+        if self.model.sel_unsel:
+            from . import radio_memory as rm
+            for bank, ch, hz, name, dup, off, tm in ((1, 1, 145_500_000, "Calling", "", 0, ""),
+                                                     (1, 2, 145_750_000, "Repeater", "-", 600_000, "Tone"),
+                                                     (2, 1, 433_500_000, "70cm call", "", 0, ""),
+                                                     (3, 1, 1_297_500_000, "23cm FM", "", 0, "")):
+                m = rm.RadioMemory(bank, ch, empty=False, freq=hz, name=name, duplex=dup,
+                                   offset=off, tone_mode=tm)
+                self.mem_channels[(bank, ch)] = rm.encode(m)
         self._demo = None              # demo signals for the built-in decoders (see _make_audio)
         # IC-7760: start with the SUB receiver off, like a radio in single watch.
         # IC-9700: MAIN and SUB bands are always on.
@@ -147,6 +158,24 @@ class SimulatorTransport(Transport):
                 if self.model.sel_unsel and self._band(hz) == self._band(self.freq[1 - s]):
                     return self._reply(civ.NG)        # IC-9700: MAIN and SUB can't share a band
                 self.freq[s] = hz; self._ok()
+            elif f.cmd == civ.CMD_EXT and b[:1] == b"\x00" and self.model.sel_unsel and len(b) >= 4:
+                loc = b[1:4]
+                key = (civ.bcd_be_to_int(loc[:1]), civ.bcd_be_to_int(loc[1:3]))
+                if not (1 <= key[0] <= 3 and 1 <= key[1] <= 99):
+                    return self._reply(civ.NG)
+                if len(b) == 4:                                   # read
+                    rec = self.mem_channels.get(key)
+                    self._reply(f.cmd, 0x00, rec if rec else loc + b"\xff")
+                elif len(b) == 5 and b[4] == 0xFF:                # clear
+                    self.mem_channels.pop(key, None); self._ok()
+                elif len(b) == 1 + 67:                            # write
+                    from . import radio_memory as rm
+                    hz = civ.bcd_to_freq(b[5:10])
+                    if rm.band_of(hz) != key[0]:
+                        return self._reply(civ.NG)
+                    self.mem_channels[key] = bytes(b[1:]); self._ok()
+                else:
+                    self._reply(civ.NG)
             elif f.cmd == civ.CMD_EXT and b[:1] == b"\x06":     # 1A 06: DATA mode + filter
                 if len(b) >= 3:
                     self.data[s], self.filt[s] = b[1], b[2]; self._ok()

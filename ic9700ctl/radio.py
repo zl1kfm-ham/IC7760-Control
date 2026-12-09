@@ -9,7 +9,7 @@ import time
 import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import civ, models
+from . import civ, models, radio_memory
 from .scheduler import PRIO_POLL, PRIO_PTT, PRIO_READ, PRIO_SET, CivScheduler, Command
 from .transports import Transport
 
@@ -105,6 +105,7 @@ class RadioController(QObject):
     audioFrame = Signal(object, int)          # receive audio: np.float32 samples, sample rate
     dataOffModChanged = Signal(int)           # DATA OFF MOD value read from the radio
     dataModChanged = Signal(int)              # DATA MOD value read from the radio
+    memoryChannel = Signal(object)            # radio_memory.RadioMemory read from the radio (1A 00)
     aboutToDisconnect = Signal()              # last chance to queue "put it back" commands
 
     _rx_bytes = Signal(bytes)                 # thread -> Qt marshalling
@@ -477,6 +478,21 @@ class RadioController(QObject):
         self.subRxChanged.emit(on)
         log.info("SUB receiver %s", "on" if on else "off")
 
+    # -- the radio's own memory channels (1A 00), for programming them from the PC
+    def read_memory_channel(self, bank: int, channel: int, prio: int = PRIO_POLL) -> None:
+        """Read one channel; the answer arrives as memoryChannel. Bulk reads go in with the
+        background polling so the display keeps updating."""
+        # as separate ints, so the scheduler matches the reply on its 00 sub-command
+        self.read(civ.CMD_EXT, *radio_memory.read_payload(bank, channel), key=("rmem", bank, channel),
+                  prio=prio)
+
+    def write_memory_channel(self, m) -> None:
+        """Write (or clear, if m.empty) one channel, then read it back to show what the radio kept."""
+        self.send(civ.CMD_EXT, 0x00, radio_memory.encode(m), key=("rmem-w", m.bank, m.channel))
+        log.info("memory %s ch %d: %s", m.band_name, m.channel,
+                 "clear" if m.empty else f"{m.freq} Hz {m.mode} '{m.name}'")
+        self.read_memory_channel(m.bank, m.channel, prio=PRIO_READ)
+
     def swap_main_sub(self) -> None:
         self.send(civ.CMD_VFO, 0xB0)
         if self.model.sel_unsel:
@@ -725,6 +741,10 @@ class RadioController(QObject):
             self._update_mode(b[0], b[1], b[3], bool(b[2]))
         elif f.cmd == civ.CMD_RX and len(b) >= 3:
             self._rx_reply(b[0], b[1], b[2:])
+        elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x00:
+            m = radio_memory.decode(b[1:])
+            if m is not None:
+                self.memoryChannel.emit(m)
         elif f.cmd == civ.CMD_EXT and len(b) >= 3 and b[0] == 0x06 and self.model.sel_unsel:
             # 1A 06 <data> <filter>: DATA mode of the selected band
             if self.mode[sel] in civ.MODE_CODES:

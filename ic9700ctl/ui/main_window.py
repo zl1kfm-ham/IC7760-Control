@@ -494,6 +494,8 @@ class MainWindow(QMainWindow):
         radio.addAction("Demo mode (no radio needed)").triggered.connect(self.start_demo)
         radio.addAction("Capture 10 s of radio data").triggered.connect(self._start_capture)
         radio.addAction("Station details…").triggered.connect(self._station_details)
+        radio.addAction("Memory channels (program the radio)…").triggered.connect(
+            self.open_radio_memories)
         radio.addSeparator()
         # the IC-7760 has its own program
         radio.addAction("Open IC7760 Control").triggered.connect(lambda: self.open_other_program())
@@ -806,6 +808,18 @@ class MainWindow(QMainWindow):
         return lvl / 255 * self.max_watts()
 
     # ------------------------------------------------------------ radio models / windows
+    def open_radio_memories(self) -> None:
+        """The radio's own memory channels, edited here and written to the IC-9700."""
+        from .radio_memory_dialog import RadioMemoryDialog
+        dlg = getattr(self, "_radio_mem_dlg", None)
+        if dlg is None or not dlg.isVisible():
+            dlg = self._radio_mem_dlg = RadioMemoryDialog(self.radio, self)
+            dlg.setAttribute(Qt.WA_DeleteOnClose)
+            dlg.destroyed.connect(lambda: setattr(self, "_radio_mem_dlg", None))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
     def open_other_program(self, demo: bool = False) -> None:
         """Start IC7760 Control: a separate program with its own window and settings."""
         from .. import other_program
