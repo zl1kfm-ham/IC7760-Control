@@ -281,16 +281,14 @@ class RadioController(QObject):
             self._radio_sel = payload[0] - 0xD0       # the band the radio has selected from now on
             if self.model.sel_unsel and self._sel_pending:
                 self._sel_pending -= 1
-        elif self.model.sel_unsel and c.cmd in (civ.CMD_SEL_FREQ, civ.CMD_SEL_MODE) and payload:
-            # IC-9700: always 00 = the selected band (01 is its VFO B, not the other band).
-            # The band was selected first (see _select_for_change), so this reaches it.
-            if payload[0] != self._radio_sel and not c.is_read:
-                log.warning("not sent: %s for the unselected band", "frequency" if c.cmd ==
-                            civ.CMD_SEL_FREQ else "mode")
-                c.done = True
-                self.sched.in_flight = None
-                return
-            payload = (0x00,) + tuple(payload[1:])
+        elif (self.model.sel_unsel and isinstance(c.key, tuple) and len(c.key) == 2
+              and c.key[0] in ("freq", "mode", "data") and c.key[1] != self._radio_sel):
+            # IC-9700: 03-06 and 1A 06 act on the selected band. The band was selected first
+            # (see _select_for_change); if it somehow isn't, don't touch the wrong band.
+            log.warning("not sent: %s for the unselected band", c.key[0])
+            c.done = True
+            self.sched.in_flight = None
+            return
         self.transport.write(civ.encode(self.radio_addr, c.cmd, *payload, ctrl=self.ctrl_addr))
 
     def send(self, cmd: int, *payload, key=None, prio: int = PRIO_SET) -> None:
@@ -308,17 +306,21 @@ class RadioController(QObject):
     def set_freq(self, rx: int, hz: int) -> None:
         hz = self.model.clamp_freq(int(hz))
         if self.model.sel_unsel:
-            self._select_for_change(rx)
-            other = 1 - rx
+            # IC-9700: select the band, then 05 sets the selected band's frequency
             b = self._band_index(hz)
-            if b is not None and b == self._band_index(self.freq[other]) != self._band_index(self.freq[rx]):
-                # MAIN and SUB can't share a band: exchange the bands (07 B0), as the radio
-                # does when you pick the other band's band, then tune
-                log.info("%s to %s: exchanging MAIN and SUB bands", "SUB" if rx else "MAIN",
-                         self.model.band_names[b] if b < len(self.model.band_names) else b)
-                self.send(civ.CMD_VFO, 0xB0)
-                self._swap_bands()
-        self.send(civ.CMD_SEL_FREQ, rx, civ.freq_to_bcd(hz), key=("freq", rx))
+            if b is not None and b == self._band_index(self.freq[1 - rx]):
+                # MAIN and SUB can't share a band: say so, change nothing (M<>S swaps them)
+                name = self.model.band_names[b] if b < len(self.model.band_names) else "that band"
+                msg = (f"{'MAIN' if rx else 'SUB'} is on {name}: the IC-9700 can't have MAIN and "
+                       f"SUB on the same band. Use M⇄S to swap them.")
+                log.info("%s", msg)
+                self.log.emit(msg)
+                self.freqChanged.emit(rx, self.freq[rx])      # put the display back
+                return
+            self._select_for_change(rx)
+            self.send(civ.CMD_SET_FREQ, civ.freq_to_bcd(hz), key=("freq", rx))
+        else:
+            self.send(civ.CMD_SEL_FREQ, rx, civ.freq_to_bcd(hz), key=("freq", rx))
         self.freq[rx] = hz
         self.freqChanged.emit(rx, hz)
 
@@ -330,7 +332,13 @@ class RadioController(QObject):
         d = self.data[rx] if data is None else data
         if mode not in ("LSB", "USB", "AM", "FM"):
             d = False                       # DATA only exists for SSB/AM/FM
-        self.send(civ.CMD_SEL_MODE, rx, code, 0x01 if d else 0x00, f, key=("mode", rx))
+        if self.model.sel_unsel:
+            # IC-9700: 06 mode + filter, then 1A 06 DATA + filter, on the selected band
+            self.send(civ.CMD_SET_MODE, code, f, key=("mode", rx))
+            if mode in ("LSB", "USB", "AM", "FM"):
+                self.send(civ.CMD_EXT, 0x06, 0x01 if d else 0x00, f if d else 0x00, key=("data", rx))
+        else:
+            self.send(civ.CMD_SEL_MODE, rx, code, 0x01 if d else 0x00, f, key=("mode", rx))
         self.mode[rx], self.filter[rx], self.data[rx] = mode, f, d
         self.modeChanged.emit(rx, mode, f, d)
         self.read_rx(rx, "WIDTH", prio=PRIO_READ)   # width depends on mode + FIL
@@ -471,6 +479,11 @@ class RadioController(QObject):
 
     def swap_main_sub(self) -> None:
         self.send(civ.CMD_VFO, 0xB0)
+        if self.model.sel_unsel:
+            # IC-9700: the bands change sides; ours follow, then read the selected one
+            self._swap_bands()
+            self._read_selected_band(self.selected)
+            return
         for rx in (MAIN, SUB):   # refresh both readouts promptly after the swap
             self.read(civ.CMD_SEL_FREQ, rx, key=("freq", rx), prio=PRIO_READ)
             self.read(civ.CMD_SEL_MODE, rx, key=("mode", rx), prio=PRIO_READ)
@@ -523,14 +536,17 @@ class RadioController(QObject):
         # IC-9700: only the selected band can be read (see _sync_other_band); which band is
         # selected is read just before, so a MAIN/SUB press on the radio is seen first
         live = (self.selected,) if self.model.sel_unsel else (MAIN, SUB)
-        if t % 3 == 0:
-            if self.model.sel_unsel:
+        if self.model.sel_unsel:
+            if t % 3 == 0:
                 self.read(civ.CMD_VFO, 0xD2, key="vfo-select", prio=PRIO_READ)
+                self._read_selected_band(self.selected, mode=(t % 6 == 0))
+        elif t % 3 == 0:
             for rx in live:
                 self.read(civ.CMD_SEL_FREQ, rx, key=("freq", rx), prio=PRIO_READ)
         if t % 6 == 0:
-            for rx in live:
-                self.read(civ.CMD_SEL_MODE, rx, key=("mode", rx), prio=PRIO_READ)
+            if not self.model.sel_unsel:
+                for rx in live:
+                    self.read(civ.CMD_SEL_MODE, rx, key=("mode", rx), prio=PRIO_READ)
             self.read(civ.CMD_TX, 0x00, key="ptt", prio=PRIO_READ)
             if not self.model.sel_unsel:
                 self.read(civ.CMD_VFO, 0xD2, key="vfo-select")  # follow the radio's MAIN/SUB key
@@ -681,10 +697,18 @@ class RadioController(QObject):
         # until the original band is selected again
         self._sel_pending += 2
         self.send(civ.CMD_VFO, 0xD0 + other)
-        self.read(civ.CMD_SEL_FREQ, other, key=("freq", other), prio=PRIO_SET)
-        self.read(civ.CMD_SEL_MODE, other, key=("mode", other), prio=PRIO_SET)
+        self._read_selected_band(other, prio=PRIO_SET)
         self.send(civ.CMD_VFO, 0xD0 + cur)
         self._scope_follow(cur)
+
+    def _read_selected_band(self, rx: int, prio: int = PRIO_READ, freq=True, mode=True) -> None:
+        """IC-9700: frequency (03), mode + filter (04) and DATA (1A 06) of the selected band;
+        rx is which band that is (the replies are filed under it)."""
+        if freq:
+            self.read(civ.CMD_READ_FREQ, key=("freq", rx), prio=prio)
+        if mode:
+            self.read(civ.CMD_READ_MODE, key=("mode", rx), prio=prio)
+            self.read(civ.CMD_EXT, 0x06, key=("data", rx), prio=prio)
 
     def _dispatch(self, f: civ.Frame) -> None:
         b = f.body
@@ -701,6 +725,10 @@ class RadioController(QObject):
             self._update_mode(b[0], b[1], b[3], bool(b[2]))
         elif f.cmd == civ.CMD_RX and len(b) >= 3:
             self._rx_reply(b[0], b[1], b[2:])
+        elif f.cmd == civ.CMD_EXT and len(b) >= 3 and b[0] == 0x06 and self.model.sel_unsel:
+            # 1A 06 <data> <filter>: DATA mode of the selected band
+            if self.mode[sel] in civ.MODE_CODES:
+                self._update_mode(sel, civ.MODE_CODES[self.mode[sel]], self.filter[sel], bool(b[1]))
         elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == self.model.menu_data_off_mod:
             self.dataOffModChanged.emit(b[3])
         elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == self.model.menu_data_mod:
@@ -788,8 +816,11 @@ class RadioController(QObject):
                 if self._band_conflicts < 3:
                     self.read(civ.CMD_VFO, 0xD2, key="vfo-select", prio=PRIO_SET)
                     return
-                log.info("bands exchanged on the radio: reading the other band again")
-                self._other_synced = False
+                # (bands exchanged on the radio itself: take it; the other side's readout
+                # updates when that band is next selected - no automatic re-reading, which
+                # switched the radio's MAIN/SUB back and forth)
+                log.info("%s now on another band than expected: taking the radio's reading",
+                         "SUB" if rx else "MAIN")
             self._band_conflicts = 0
         if rx in (0, 1) and hz != self.freq[rx]:
             self.freq[rx] = hz

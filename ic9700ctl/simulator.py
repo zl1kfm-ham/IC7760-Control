@@ -20,6 +20,9 @@ _RX_CODES = {(civ.CMD_LEVEL, s) for s in (civ.LVL_AF, civ.LVL_RF, civ.LVL_SQL, c
                                         civ.FN_ANF, civ.FN_MNF)} | {(civ.CMD_EXT, civ.EXT_FILTER_WIDTH)}
 
 
+MAIN_BAND = 0
+
+
 class SimulatorTransport(Transport):
     name = "simulator"
 
@@ -102,9 +105,11 @@ class SimulatorTransport(Transport):
                 or (f.cmd == civ.CMD_TX and b[:1] == b"\x01" and not m.has_atu))
 
     def _sel_rx(self, code: int) -> int:
-        """25/26 receiver byte: MAIN/SUB on the IC-7760, selected/other band on the IC-9700."""
+        """25/26 receiver byte: MAIN/SUB on the IC-7760. On the real IC-9700, 25 00 kept
+        answering with MAIN's frequency after SUB was selected (log 2026-12-09 13:02), so here
+        00 is always MAIN (and 01 is refused, above)."""
         if self.model.sel_unsel:
-            return self.selected if code == 0 else 1 - self.selected
+            return MAIN_BAND
         return code
 
     def _band(self, hz: int) -> int:
@@ -138,7 +143,15 @@ class SimulatorTransport(Transport):
             elif f.cmd == civ.CMD_READ_MODE:
                 self._reply(f.cmd, self.mode[s], self.filt[s])
             elif f.cmd == civ.CMD_SET_FREQ:
-                self.freq[s] = civ.bcd_to_freq(b[:5]); self._ok()
+                hz = civ.bcd_to_freq(b[:5])
+                if self.model.sel_unsel and self._band(hz) == self._band(self.freq[1 - s]):
+                    return self._reply(civ.NG)        # IC-9700: MAIN and SUB can't share a band
+                self.freq[s] = hz; self._ok()
+            elif f.cmd == civ.CMD_EXT and b[:1] == b"\x06":     # 1A 06: DATA mode + filter
+                if len(b) >= 3:
+                    self.data[s], self.filt[s] = b[1], b[2]; self._ok()
+                else:
+                    self._reply(f.cmd, 0x06, self.data[s], self.filt[s])
             elif f.cmd == civ.CMD_SET_MODE:
                 self.mode[s] = b[0]
                 if len(b) > 1:

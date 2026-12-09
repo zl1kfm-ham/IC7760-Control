@@ -176,14 +176,35 @@ def test_9700_sub_band_tunes_and_stays(ic9700):
     assert not _refused(rc, b"\x25") and not _refused(rc, b"\x26")
 
 
-def test_9700_band_taken_by_other_side_exchanges(ic9700):
-    """MAIN to 70 cm while SUB is on 70 cm: exchange the bands (07 B0), as the radio does."""
+def test_9700_band_taken_by_other_side_is_refused(ic9700):
+    """MAIN to 70 cm while SUB is on 70 cm: the IC-9700 can't; say so and change nothing
+    (the automatic band exchange made the displays jump on the radio, 2026-12-09)."""
     rc, sim, _ = ic9700
     _spin(1500)
+    msgs = []
+    rc.log.connect(msgs.append)
     rc.set_freq(MAIN, 435_000_000)
     _spin(1500)
-    assert sim.freq == rc.freq == [435_000_000, 144_174_000]
-    assert not _refused(rc, b"\x25")
+    assert sim.freq == rc.freq == [144_174_000, 432_174_000]
+    assert any("same band" in m for m in msgs)
+    rc.swap_main_sub()                         # M<>S does exchange them
+    _spin(1500)
+    assert sim.freq == rc.freq == [432_174_000, 144_174_000]
+
+
+def test_9700_uses_selected_band_commands_only(ic9700):
+    """25/26 00 stayed on MAIN on the real radio after selecting SUB: never use 25/26."""
+    rc, sim, _ = ic9700
+    sent = []
+    orig = sim.write
+    sim.write = lambda data: (sent.append(bytes(data)), orig(data))[1]
+    rc.set_freq(SUB, 433_000_000)
+    rc.set_mode(SUB, "USB", data=True)
+    _spin(2500)
+    assert any(len(s) > 4 and s[4] == 0x05 for s in sent)          # 05 set frequency went out
+    assert not any(len(s) > 4 and s[4] in (0x25, 0x26) for s in sent)
+    assert sim.freq[SUB] == 433_000_000 and sim.data[SUB] == 1
+    assert rc.freq[SUB] == 433_000_000 and rc.mode[SUB] == "USB" and rc.data[SUB]
 
 
 def test_9700_follows_band_selected_on_the_radio(ic9700):

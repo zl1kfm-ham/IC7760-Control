@@ -15,6 +15,8 @@
 #define AppExe "IC7760 Control.exe"
 #define Name9700 "IC-9700 Control"
 #define Exe9700 "IC-9700 Control.exe"
+#define GroupName "IC-7760 and IC-9700 Control"
+#define OldGroup "{autoprograms}\IC7760 Control"
 
 [Setup]
 ; same AppId as before: installing this upgrades the earlier IC7760 Control
@@ -24,7 +26,10 @@ AppVersion={#AppVersion}
 AppVerName=IC7760 Control {#AppVersion} and IC-9700 Control {#Version9700}
 AppPublisher=icomctl
 DefaultDirName={autopf}\{#AppName}
-DefaultGroupName={#AppName}
+; Start menu folder names both radios (another program called "IC-7760 Control" exists);
+; don't reuse the folder an earlier version used
+DefaultGroupName={#GroupName}
+UsePreviousGroup=no
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName=IC7760 Control and IC-9700 Control
 OutputDir=..\dist\installer
@@ -52,10 +57,16 @@ Name: "desktopicon"; Description: "Desktop shortcut for IC7760 Control"; GroupDe
 Name: "desktopicon9700"; Description: "Desktop shortcut for IC-9700 Control"; GroupDescription: "Additional shortcuts:"; Components: ic9700
 
 [InstallDelete]
-; 0.9.0 test builds ran the IC-9700 from IC7760 Control.exe with --radio: those shortcuts go
-Type: files; Name: "{group}\IC-9700 Control.lnk"
-Type: files; Name: "{group}\IC-9700 Control (demo - no radio).lnk"
-Type: files; Name: "{group}\Uninstall IC7760 Control.lnk"
+; shortcuts earlier versions put in the old "IC7760 Control" Start menu folder (only ours,
+; by name); the folder itself goes only if nothing else is left in it
+Type: files; Name: "{#OldGroup}\IC7760 Control.lnk"
+Type: files; Name: "{#OldGroup}\IC7760 Control (demo - no radio).lnk"
+Type: files; Name: "{#OldGroup}\IC-9700 Control.lnk"
+Type: files; Name: "{#OldGroup}\IC-9700 Control (demo - no radio).lnk"
+Type: files; Name: "{#OldGroup}\Uninstall IC7760 Control.lnk"
+Type: files; Name: "{#OldGroup}\Uninstall.lnk"
+Type: dirifempty; Name: "{#OldGroup}"
+; 0.9.0's IC-9700 desktop shortcut started IC7760 Control.exe --radio IC-9700
 Type: files; Name: "{autodesktop}\IC-9700 Control.lnk"
 
 [Files]

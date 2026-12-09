@@ -16,10 +16,12 @@ either one on the *Select Components* page.
   `IC-9700 Control` subfolder. It has its own settings and `Documents\IC-9700 Control`.
   - **One scope**, which follows the selected band.
   - **Receive controls** act on the selected band.
-  - **SUB band:** the program changes only the selected band, as the radio's own panel does. On the IC-9700, CI-V
-    `25`/`26` with `01` is the selected band's VFO B, not the other band. To tune or change the mode of the other
+  - **SUB band:** the program changes only the selected band, as the radio's own panel does, using the
+    classic commands `03`/`04`/`05`/`06` and `1A 06` (DATA). It doesn't use `25`/`26`: on the radio, `25 00`
+    stayed on MAIN after SUB was selected, and `25 01` was refused. To tune or change the mode of the other
     band, the program selects that band first. When it connects, it reads the unselected band once by selecting
-    it briefly.
+    it briefly. MAIN and SUB can't be on the same band; the program says so instead of exchanging them,
+    and M⇄S swaps them.
 - Each program's **Radio** menu can open the other one, and each disconnects without changing anything if
   it finds itself connected to the other radio.
 
