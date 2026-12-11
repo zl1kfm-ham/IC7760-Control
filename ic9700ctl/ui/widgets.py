@@ -9,7 +9,9 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter,
                            QPainterPath, QPen)
-from PySide6.QtWidgets import QInputDialog, QSizePolicy, QWidget
+from PySide6.QtWidgets import QInputDialog, QMessageBox, QSizePolicy, QWidget
+
+from .. import models
 
 # shared theme colours: rewritten in place when the light/dark theme changes
 from .theme import (ACCENT, BORDER, BRIGHT, GRID, PANEL, RAISED, SCOPE_BG, SUB_ACCENT, TEXT,
@@ -187,11 +189,44 @@ class FrequencyDisplay(QWidget):
         self._ask_frequency()
 
     def _ask_frequency(self) -> None:
+        """Type a frequency in MHz (146.625, 438.5, 1296.5), starting from the VFO's own.
+        (It used to ask in kHz limited to 30-60000, the IC-7760's range: on the IC-9700 it
+        showed 60000.000 and refused every VHF/UHF frequency.)"""
+        bands = ", ".join(f"{lo / 1e6:g}-{hi / 1e6:g}" for lo, hi in models.current().coverage)
+        text = f"{self.hz / 1e6:.6f}".rstrip("0").rstrip(".") if self.hz else ""
+        while True:
+            s, ok = QInputDialog.getText(self, f"{self.label} frequency",
+                                         f"Frequency in MHz ({bands}):", text=text)
+            if not ok:
+                return
+            hz = parse_frequency(s)
+            if hz is not None:
+                self.tuneRequested.emit(hz)
+                return
+            text = s
+            QMessageBox.warning(self, f"{self.label} frequency",
+                                f"'{s}' isn't a frequency the {models.current().key} covers "
+                                f"({bands} MHz).")
 
-        val, ok = QInputDialog.getDouble(self, f"{self.label} frequency", "Frequency (kHz):",
-                                         self.hz / 1000, 30, 60000, 3)
-        if ok:
-            self.tuneRequested.emit(int(round(val * 1000)))
+
+def parse_frequency(text: str) -> int | None:
+    """MHz as typed (146.625, 438,5, 1296.500) -> Hz, or None if it isn't in the radio's
+    coverage. A number too big to be MHz is taken as kHz (146625) or Hz (146625000)."""
+    t = text.strip().lower().replace(",", ".").replace(" ", "")
+    for unit in ("mhz", "khz", "hz"):
+        if t.endswith(unit):
+            t = t[: -len(unit)]
+            break
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    if v <= 0:
+        return None
+    hz = int(round(v * 1e6)) if v < 10_000 else int(round(v * 1e3)) if v < 10_000_000 else int(round(v))
+    if any(lo <= hz <= hi for lo, hi in models.current().coverage):
+        return hz
+    return None
 
 
 # ------------------------------------------------------------------ meters
