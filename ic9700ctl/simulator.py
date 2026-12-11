@@ -189,13 +189,19 @@ class SimulatorTransport(Transport):
             elif f.cmd == civ.CMD_VFO and not b:                  # 07: VFO mode
                 self.mem_mode = getattr(self, "mem_mode", [False, False])
                 self.mem_mode[s] = False; self._ok()
-            elif f.cmd == civ.CMD_MEM:                            # 08 [channel]: memory mode
+            elif f.cmd == civ.CMD_MEM:
+                # like the real IC-9700 (log 2026-12-11): 08 <ch> only picks the channel,
+                # a bare 08 switches to memory mode; in memory mode the channel loads
                 self.mem_mode = getattr(self, "mem_mode", [False, False])
-                self.mem_mode[s] = True
+                self.mem_ch = getattr(self, "mem_ch", [1, 1])
                 if len(b) >= 2:
+                    self.mem_ch[s] = civ.bcd_be_to_int(b[:2])
+                else:
+                    self.mem_mode[s] = True
+                if self.mem_mode[s]:
                     from . import radio_memory as rm
                     bank = rm.band_of(self.freq[s])
-                    rec = self.mem_channels.get((bank, civ.bcd_be_to_int(b[:2])))
+                    rec = self.mem_channels.get((bank, self.mem_ch[s]))
                     if rec:
                         m = rm.decode(rec)
                         self.freq[s], self.mode[s] = m.freq, civ.MODE_CODES[m.mode]

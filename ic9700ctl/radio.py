@@ -161,6 +161,7 @@ class RadioController(QObject):
         self.mem_mode = [False, False]          # VFO / memory mode per band, as set from here
         self.mem_channel = [0, 0]
         self.mem_cache: dict = {}               # (bank, channel) -> RadioMemory read from the radio
+        self._recall_check: list = [None, None]  # frequency before a memory recall, for the log
         self._scope_oor = [False, False]
         self._band_conflicts = 0
         self.halted = False   # connected to a different model than this window's: send nothing
@@ -291,7 +292,7 @@ class RadioController(QObject):
             if self.model.sel_unsel and self._sel_pending:
                 self._sel_pending -= 1
         elif (self.model.sel_unsel and isinstance(c.key, tuple) and len(c.key) == 2
-              and c.key[0] in ("freq", "mode", "data", "vfomem") and c.key[1] != self._radio_sel):
+              and c.key[0] in ("freq", "mode", "data", "vfomem", "memch") and c.key[1] != self._radio_sel):
             # IC-9700: 03-06 and 1A 06 act on the selected band. The band was selected first
             # (see _select_for_change); if it somehow isn't, don't touch the wrong band.
             log.warning("not sent: %s for the unselected band", c.key[0])
@@ -512,10 +513,14 @@ class RadioController(QObject):
         (channels 1-99 of the band the receiver is on)."""
         self._select_for_change(rx)
         if channel:
-            self.send(civ.CMD_MEM, civ.int_to_bcd_be(channel, 2), key=("vfomem", rx))
+            # 08 <ch> only picks the channel (the radio accepted it and stayed in VFO mode,
+            # log 2026-12-11); a bare 08 then switches to memory mode. Separate keys, so the
+            # second doesn't replace the first in the queue.
+            self.send(civ.CMD_MEM, civ.int_to_bcd_be(channel, 2), key=("memch", rx))
             self.mem_channel[rx] = channel
-        else:
-            self.send(civ.CMD_MEM, key=("vfomem", rx))
+        self.send(civ.CMD_MEM, key=("vfomem", rx))
+        self._recall_check[rx] = self.freq[rx]
+        self._recall_reads = [0, 0]
         self.mem_mode[rx] = True
         self.memModeChanged.emit(rx, True, self.mem_channel[rx])
         log.info("%s: memory mode%s", "SUB" if rx else "MAIN", f", channel {channel}" if channel else "")
@@ -878,6 +883,21 @@ class RadioController(QObject):
                 log.info("%s now on another band than expected: taking the radio's reading",
                          "SUB" if rx else "MAIN")
             self._band_conflicts = 0
+        if rx in (0, 1) and self._recall_check[rx] is not None:
+            # for the log: did the memory recall move the frequency?
+            before = self._recall_check[rx]
+            if hz != before:
+                log.info("%s after memory recall: %d Hz (was %d)", "SUB" if rx else "MAIN", hz, before)
+                self._recall_check[rx] = None
+            else:
+                n = getattr(self, "_recall_reads", [0, 0])
+                n[rx] += 1
+                self._recall_reads = n
+                if n[rx] >= 8:
+                    log.info("%s after memory recall: frequency unchanged (%d Hz)",
+                             "SUB" if rx else "MAIN", hz)
+                    self._recall_check[rx] = None
+                    n[rx] = 0
         if rx in (0, 1) and hz != self.freq[rx]:
             self.freq[rx] = hz
             self.freqChanged.emit(rx, hz)

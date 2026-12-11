@@ -36,8 +36,9 @@ def test_memory_recall_on_sub_selects_sub_then_08(ic9700):
     _spin(1500)
     cmds = [s[4:-1] for s in sent if len(s) > 5]
     i_sel = cmds.index(bytes([0x07, 0xD1]))
-    i_mem = cmds.index(bytes([0x08, 0x00, 0x01]))
-    assert i_sel < i_mem
+    i_ch = cmds.index(bytes([0x08, 0x00, 0x01]))          # pick the channel...
+    i_mem = cmds.index(bytes([0x08]))                      # ...then switch to memory mode
+    assert i_sel < i_ch < i_mem
     assert sim.freq[SUB] == 433_500_000 and rc.freq[SUB] == 433_500_000
     assert rc.mem_mode[SUB] and rc.mem_channel[SUB] == 1 and not rc.mem_mode[MAIN]
 
