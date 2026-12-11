@@ -107,6 +107,8 @@ class RadioController(QObject):
     dataModChanged = Signal(int)              # DATA MOD value read from the radio
     memoryChannel = Signal(object)            # radio_memory.RadioMemory read from the radio (1A 00)
     memModeChanged = Signal(int, bool, int)   # rx, memory mode?, channel (0 = not known)
+    memoryFailed = Signal(int, int, str)      # bank, channel, why: a 1A 00 read/write refused or lost
+    scanChanged = Signal(int, str)            # rx, "" (stopped) or the scan running
     scopeStatus = Signal(int, str)            # rx, "" or a reason the scope has no sweep
     aboutToDisconnect = Signal()              # last chance to queue "put it back" commands
 
@@ -162,6 +164,9 @@ class RadioController(QObject):
         self.mem_channel = [0, 0]
         self.mem_cache: dict = {}               # (bank, channel) -> RadioMemory read from the radio
         self._recall_check: list = [None, None]  # frequency before a memory recall, for the log
+        self.scanning = ["", ""]                 # the scan running per band, as started here
+        self.delta_span = 0xA2
+        self.scan_resume = True
         self._scope_oor = [False, False]
         self._band_conflicts = 0
         self.halted = False   # connected to a different model than this window's: send nothing
@@ -251,6 +256,8 @@ class RadioController(QObject):
                 log.warning("radio won't read S-meters per receiver; using one S-meter "
                             "for the selected receiver")
                 self.log.emit("This radio reads one S-meter (the selected receiver)")
+        if isinstance(c.key, tuple) and c.key[:1] in (("rmem",), ("rmem-w",)):
+            self.memoryFailed.emit(c.key[1], c.key[2], what)   # NG or no answer
         if what.startswith("rejected"):
             if c.is_read:
                 k = (c.cmd, c.payload)
@@ -292,7 +299,7 @@ class RadioController(QObject):
             if self.model.sel_unsel and self._sel_pending:
                 self._sel_pending -= 1
         elif (self.model.sel_unsel and isinstance(c.key, tuple) and len(c.key) == 2
-              and c.key[0] in ("freq", "mode", "data", "vfomem", "memch") and c.key[1] != self._radio_sel):
+              and c.key[0] in ("freq", "mode", "data", "vfomem", "memch", "scan") and c.key[1] != self._radio_sel):
             # IC-9700: 03-06 and 1A 06 act on the selected band. The band was selected first
             # (see _select_for_change); if it somehow isn't, don't touch the wrong band.
             log.warning("not sent: %s for the unselected band", c.key[0])
@@ -315,6 +322,8 @@ class RadioController(QObject):
 
     def set_freq(self, rx: int, hz: int) -> None:
         hz = self.model.clamp_freq(int(hz))
+        if self.scanning[rx]:
+            self.stop_scan(rx)          # tuning by hand ends a scan, as on the radio
         if self.model.sel_unsel:
             # IC-9700: select the band, then 05 sets the selected band's frequency
             b = self._band_index(hz)
@@ -501,6 +510,8 @@ class RadioController(QObject):
 
     def set_vfo_mode(self, rx: int) -> None:
         """07: VFO mode on this receiver's band (selected first)."""
+        if self.scanning[rx]:
+            self.stop_scan(rx)
         self._select_for_change(rx)
         self.send(civ.CMD_VFO, key=("vfomem", rx))
         self.mem_mode[rx] = False
@@ -511,6 +522,8 @@ class RadioController(QObject):
     def set_memory_channel(self, rx: int, channel: int | None = None) -> None:
         """08 [channel]: memory mode on this receiver's band, on a channel if given
         (channels 1-99 of the band the receiver is on)."""
+        if self.scanning[rx]:
+            self.stop_scan(rx)
         self._select_for_change(rx)
         if channel:
             # 08 <ch> only picks the channel (the radio accepted it and stayed in VFO mode,
@@ -525,6 +538,51 @@ class RadioController(QObject):
         self.memModeChanged.emit(rx, True, self.mem_channel[rx])
         log.info("%s: memory mode%s", "SUB" if rx else "MAIN", f", channel {channel}" if channel else "")
         self._read_selected_band(rx, prio=PRIO_READ)
+
+    # -- scanning (CI-V 0E), on the selected band. Programmed and ΔF scans run in VFO mode,
+    #    memory and select-memory scans in memory mode: the mode is switched first.
+    SCANS = {
+        "prog": ("Programmed scan", False, 0x01),     # between the band's scan edges (1A/1B...)
+        "fine": ("Fine programmed scan", False, 0x12),
+        "delta": ("ΔF scan", False, 0x03),            # around the VFO frequency, ±span
+        "mem": ("Memory scan", True, 0x01),
+        "sel": ("Select memory scan", True, 0x23),    # only channels marked SEL
+    }
+    DELTA_SPANS = {0xA1: "±5 kHz", 0xA2: "±10 kHz", 0xA3: "±20 kHz", 0xA4: "±50 kHz",
+                   0xA5: "±100 kHz", 0xA6: "±500 kHz", 0xA7: "±1 MHz"}
+
+    def start_scan(self, rx: int, kind: str) -> None:
+        name, in_mem, sub = self.SCANS[kind]
+        self._select_for_change(rx)
+        if in_mem and not self.mem_mode[rx]:
+            self.send(civ.CMD_MEM, key=("vfomem", rx))
+            self.mem_mode[rx] = True
+            self.memModeChanged.emit(rx, True, self.mem_channel[rx])
+        elif not in_mem and self.mem_mode[rx]:
+            self.send(civ.CMD_VFO, key=("vfomem", rx))
+            self.mem_mode[rx] = False
+            self.memModeChanged.emit(rx, False, self.mem_channel[rx])
+        self.send(civ.CMD_SCAN, sub, key=("scan", rx))
+        self.scanning[rx] = name
+        self.scanChanged.emit(rx, name)
+        log.info("%s: %s", "SUB" if rx else "MAIN", name)
+
+    def stop_scan(self, rx: int) -> None:
+        self._select_for_change(rx)
+        self.send(civ.CMD_SCAN, 0x00, key=("scan", rx))
+        if self.scanning[rx]:
+            log.info("%s: scan stopped", "SUB" if rx else "MAIN")
+        self.scanning[rx] = ""
+        self.scanChanged.emit(rx, "")
+        self._read_selected_band(rx, prio=PRIO_READ)
+
+    def set_delta_span(self, code: int) -> None:
+        self.send(civ.CMD_SCAN, code, key="scan-span")
+        self.delta_span = code
+
+    def set_scan_resume(self, on: bool) -> None:
+        self.send(civ.CMD_SCAN, 0xD3 if on else 0xD0, key="scan-resume")
+        self.scan_resume = on
 
     def write_memory_channel(self, m) -> None:
         """Write (or clear, if m.empty) one channel, then read it back to show what the radio kept."""

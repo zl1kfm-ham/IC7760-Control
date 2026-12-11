@@ -70,3 +70,41 @@ def test_out_of_range_reported(ic9700):
     hdr = bytes([0x00, 0x01, 0x01, 0x01]) + civ.freq_to_bcd(144_000_000) + civ.freq_to_bcd(144_500_000) + b"\x01"
     rc._scope_packet(hdr)
     assert st and "OUT OF RANGE" in st[-1]
+
+
+def test_programmed_scan_moves_and_stops(ic9700):
+    rc, sim, sent = ic9700
+    sent.clear()
+    start = rc.freq[MAIN]
+    rc.start_scan(MAIN, "prog")
+    _spin(2500)
+    assert any(s[4:-1] == bytes([0x0E, 0x01]) for s in sent)
+    assert rc.freq[MAIN] != start and rc.scanning[MAIN]
+    rc.stop_scan(MAIN)
+    _spin(800)
+    assert any(s[4:-1] == bytes([0x0E, 0x00]) for s in sent)
+    f = rc.freq[MAIN]
+    _spin(1500)
+    assert rc.freq[MAIN] == f and not rc.scanning[MAIN]
+
+
+def test_select_memory_scan_switches_to_memory_mode_first(ic9700):
+    rc, sim, sent = ic9700
+    sent.clear()
+    rc.start_scan(SUB, "sel")
+    _spin(1200)
+    cmds = [s[4:-1] for s in sent if len(s) > 5]
+    assert cmds.index(bytes([0x07, 0xD1])) < cmds.index(bytes([0x08])) < cmds.index(bytes([0x0E, 0x23]))
+    rc.stop_scan(SUB)
+
+
+def test_tuning_stops_a_scan(ic9700):
+    rc, sim, sent = ic9700
+    rc.start_scan(MAIN, "delta")
+    _spin(500)
+    sent.clear()
+    rc.set_freq(MAIN, 145_000_000)
+    _spin(800)
+    cmds = [s[4:-1] for s in sent if len(s) > 5]
+    assert bytes([0x0E, 0x00]) in cmds and not rc.scanning[MAIN]
+    assert sim.freq[MAIN] == 145_000_000

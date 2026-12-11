@@ -33,6 +33,14 @@ BANDS = {1: ("2 m", 144_000_000, 148_000_000),
          2: ("70 cm", 430_000_000, 450_000_000),
          3: ("23 cm", 1_240_000_000, 1_300_000_000)}
 CHANNELS = range(1, 100)
+# per band after channel 99 (CHIRP's IC-9700 driver): programmed-scan edge pairs and CALL
+SPECIAL = {100: "1A", 101: "1B", 102: "2A", 103: "2B", 104: "3A", 105: "3B", 106: "C1", 107: "C2"}
+ALL_CHANNELS = list(CHANNELS) + list(SPECIAL)
+
+
+def channel_label(ch: int) -> str:
+    """'12', or a scan edge / call channel name ('1A' ... '3B', 'C1', 'C2')."""
+    return SPECIAL.get(ch, str(ch))
 DUPLEX = ["", "-", "+"]
 TONE_MODES = ["", "Tone", "TSQL", "DTCS", "DTCS(T)", "Tone(T)/DTCS(R)", "DTCS(T)/Tone(R)", "Tone(T)/TSQL(R)"]
 POLARITY = {0x00: "NN", 0x01: "NR", 0x10: "RN", 0x11: "RR"}

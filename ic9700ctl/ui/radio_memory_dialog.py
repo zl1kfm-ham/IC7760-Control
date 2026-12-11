@@ -26,7 +26,8 @@ COLUMNS = [
     ("Filter", ["FIL1", "FIL2", "FIL3"]), ("Duplex", ["", "-", "+"]), ("Offset (MHz)", None),
     ("Tone mode", rm.TONE_MODES), ("Tone (Hz)", [f"{t:.1f}" for t in rm.TONES]),
     ("TSQL (Hz)", [f"{t:.1f}" for t in rm.TONES]), ("DTCS", [f"{c:03d}" for c in rm.DTCS_CODES]),
-    ("DTCS pol", list(rm.POLARITY_CODES)), ("UR", None), ("R1", None), ("R2", None),
+    ("DTCS pol", list(rm.POLARITY_CODES)), ("Scan", ["", "SEL"]), ("UR", None), ("R1", None),
+    ("R2", None),
 ]
 COL = {title: i for i, (title, _) in enumerate(COLUMNS)}
 CHANGED = QColor(255, 200, 60, 90)
@@ -37,11 +38,12 @@ def cells(m: rm.RadioMemory | None) -> list[str]:
     if m is None:
         return ["?"] + [""] * (len(COLUMNS) - 1)
     if m.empty:
-        return [str(m.channel), "(empty)"] + [""] * (len(COLUMNS) - 2)
-    return [str(m.channel), m.name, f"{m.freq / 1e6:.6f}".rstrip("0").rstrip("."), m.mode,
+        return [rm.channel_label(m.channel), "(empty)"] + [""] * (len(COLUMNS) - 2)
+    return [rm.channel_label(m.channel), m.name, f"{m.freq / 1e6:.6f}".rstrip("0").rstrip("."), m.mode,
             "DATA" if m.data else "", f"FIL{m.filter}", m.duplex,
             f"{m.offset / 1e6:.6f}".rstrip("0").rstrip(".") if m.offset else "",
             m.tone_mode, f"{m.tone:.1f}", f"{m.tsql:.1f}", f"{m.dtcs:03d}", m.polarity,
+            "" if not m.select else "SEL" if m.select == 1 else f"SEL {m.select}",
             m.ur, m.r1, m.r2]
 
 
@@ -73,6 +75,12 @@ def apply_cell(m: rm.RadioMemory, col: int, text: str) -> None:
         m.dtcs = int(t)
     elif title == "DTCS pol":
         m.polarity = t
+    elif title == "Scan":
+        # select-memory scan mark (the channel record's SEL byte; other values kept)
+        if not t:
+            m.select = 0
+        elif t == "SEL" and not m.select:
+            m.select = 1
     elif title in ("UR", "R1", "R2"):
         setattr(m, title.lower(), t.upper()[:8])
 
@@ -115,6 +123,7 @@ class RadioMemoryDialog(QDialog):
         self.bad: dict[tuple[int, int], str] = {}
         self._writing: set[tuple[int, int]] = set()
         self._reading: set[tuple[int, int]] = set()
+        self.unreadable: dict[tuple[int, int], str] = {}   # reads the radio refused
         self._filling = False
 
         self.band = QComboBox()
@@ -131,7 +140,7 @@ class RadioMemoryDialog(QDialog):
             top.addWidget(w)
         top.addWidget(self.status, 1)
 
-        self.table = QTableWidget(len(rm.CHANNELS), len(COLUMNS))
+        self.table = QTableWidget(len(rm.ALL_CHANNELS), len(COLUMNS))
         self.table.setHorizontalHeaderLabels([c[0] for c in COLUMNS])
         self.table.verticalHeader().setVisible(False)
         self.table.setItemDelegate(_ChoiceDelegate(self.table))
@@ -174,6 +183,7 @@ class RadioMemoryDialog(QDialog):
         lay.addLayout(bottom)
 
         radio.memoryChannel.connect(self._on_channel)
+        radio.memoryFailed.connect(self._on_failed)
         self._fill()
         if self._connected():
             self.read_band()
@@ -189,7 +199,7 @@ class RadioMemoryDialog(QDialog):
         return self.edit[bank].get(ch) or self.orig[bank].get(ch)
 
     def _selected_channels(self) -> list[int]:
-        return sorted({i.row() + 1 for i in self.table.selectedIndexes()})
+        return sorted({rm.ALL_CHANNELS[i.row()] for i in self.table.selectedIndexes()})
 
     def _changed(self) -> list[tuple[int, int]]:
         return [(b, ch) for b in rm.BANDS for ch, m in self.edit[b].items()
@@ -211,8 +221,18 @@ class RadioMemoryDialog(QDialog):
     # ------------------------------------------------------------ table
     def _fill(self) -> None:
         bank = self._bank()
+        # channels the main window already read (Memories panel) count as read
+        for (b, ch), m in self.radio.mem_cache.items():
+            if b == bank and ch not in self.orig[bank]:
+                self.orig[bank][ch] = m
+        unread = [c for c in rm.ALL_CHANNELS
+                  if c not in self.orig[bank] and (bank, c) not in self.unreadable]
+        if self._connected() and unread and not any(k[0] == bank for k in self._reading):
+            # a band not read yet: read it now. (Unread rows can't be edited, so before
+            # this switching to 70 cm or 23 cm showed rows nothing could be typed into.)
+            self.read_band(bank)
         self._filling = True
-        for ch in rm.CHANNELS:
+        for ch in rm.ALL_CHANNELS:
             self._fill_row(bank, ch)
         self._filling = False
         self._update_status()
@@ -222,14 +242,17 @@ class RadioMemoryDialog(QDialog):
             return
         was = self._filling
         self._filling = True
-        row = ch - 1
+        row = rm.ALL_CHANNELS.index(ch)
         m = self._current(bank, ch)
         changed = ch in self.edit[bank] and not (self.orig[bank].get(ch)
                                                  and self.edit[bank][ch].same_as(self.orig[bank][ch]))
         bad = self.bad.get((bank, ch))
         for col, text in enumerate(cells(m)):
             if col == 0 and m is None:
-                text = str(ch)
+                text = rm.channel_label(ch)
+            elif col == 1 and m is None:
+                text = ("(reading…)" if (bank, ch) in self._reading else
+                        "(radio refused)" if (bank, ch) in self.unreadable else "(not read)")
             item = QTableWidgetItem(text)
             if col == 0 or (m is None):
                 item.setFlags(item.flags() & ~Qt.ItemIsEditable)
@@ -249,7 +272,7 @@ class RadioMemoryDialog(QDialog):
 
     def _start_empty(self, item: QTableWidgetItem) -> None:
         """Double-clicking an empty channel starts it from the VFO (or the band's start)."""
-        bank, ch = self._bank(), item.row() + 1
+        bank, ch = self._bank(), rm.ALL_CHANNELS[item.row()]
         m = self._current(bank, ch)
         if m is None or not m.empty:
             return
@@ -283,7 +306,7 @@ class RadioMemoryDialog(QDialog):
     def _cell_edited(self, item: QTableWidgetItem) -> None:
         if self._filling:
             return
-        bank, ch, col = self._bank(), item.row() + 1, item.column()
+        bank, ch, col = self._bank(), rm.ALL_CHANNELS[item.row()], item.column()
         cur = self._current(bank, ch)
         if cur is None:
             return
@@ -297,7 +320,44 @@ class RadioMemoryDialog(QDialog):
                                 f"{COLUMNS[col][0]}.")
             self._fill_row(bank, ch)
             return
+        other = rm.band_of(m.freq)
+        if COLUMNS[col][0] == "Frequency (MHz)" and other is not None and other != bank:
+            self._fill_row(bank, ch)               # this band's row stays as it was
+            self._move_to_band(m, other)
+            return
         self._set_edit(m)
+
+    def _move_to_band(self, m: rm.RadioMemory, bank: int) -> None:
+        """A frequency typed into another band's table: the IC-9700 keeps 99 channels per
+        band, so offer the same channel number in the right band (or its first free one)."""
+        name = rm.BANDS[bank][0]
+        known = self.orig[bank]
+
+        def free(c):
+            cur = self.edit[bank].get(c) or known.get(c)
+            return cur is not None and cur.empty
+        ch = m.channel if (m.channel in rm.CHANNELS and free(m.channel)) else \
+            next((c for c in rm.CHANNELS if free(c)), None)
+        if ch is None:
+            if len(known) < len(rm.ALL_CHANNELS):
+                QMessageBox.information(self, "Memory channels",
+                                        f"{m.freq / 1e6:g} MHz is a {name} frequency. The {name} "
+                                        f"channels are being read from the radio: try again when "
+                                        f"they're in.")
+                self.band.setCurrentIndex(self.band.findData(bank))
+            else:
+                QMessageBox.information(self, "Memory channels", f"All {name} channels are in use.")
+            return
+        if QMessageBox.question(
+                self, "Memory channels",
+                f"{m.freq / 1e6:g} MHz is a {name} frequency. The IC-9700 keeps separate memory "
+                f"channels for each band.\n\nPut it in {name} channel {ch}?") != QMessageBox.Yes:
+            return
+        m.bank, m.channel = bank, ch
+        self.band.setCurrentIndex(self.band.findData(bank))
+        self._set_edit(m)
+        self.table.selectRow(rm.ALL_CHANNELS.index(ch))
+        self.table.scrollToItem(self.table.item(rm.ALL_CHANNELS.index(ch), 0))
 
     # ------------------------------------------------------------ radio
     def read_band(self, bank: int | None = None) -> None:
@@ -305,14 +365,27 @@ class RadioMemoryDialog(QDialog):
             QMessageBox.information(self, "Memory channels", "Connect to the IC-9700 first.")
             return
         bank = bank or self._bank()
-        for ch in rm.CHANNELS:
+        for ch in rm.ALL_CHANNELS:
             self._reading.add((bank, ch))
             self.radio.read_memory_channel(bank, ch)
+        self._update_status()
+
+    def _on_failed(self, bank: int, ch: int, why: str) -> None:
+        """A channel read or write the radio refused (NG) or didn't answer."""
+        key = (bank, ch)
+        if key in self._writing:
+            self._writing.discard(key)
+            self.bad[key] = f"The radio refused this channel ({why})."
+        elif key in self._reading:
+            self._reading.discard(key)
+            self.unreadable[key] = why
+        self._fill_row(bank, ch)
         self._update_status()
 
     def _on_channel(self, m: rm.RadioMemory) -> None:
         if m.bank not in rm.BANDS:
             return
+        self.unreadable.pop((m.bank, m.channel), None)
         key = (m.bank, m.channel)
         self._reading.discard(key)
         self.orig[m.bank][m.channel] = m
@@ -410,7 +483,7 @@ class RadioMemoryDialog(QDialog):
             w.writeheader()
             n = 0
             for b in rm.BANDS:
-                for ch in rm.CHANNELS:
+                for ch in rm.ALL_CHANNELS:
                     m = self._current(b, ch)
                     if m is not None and not m.empty:
                         w.writerow(rm.to_row(m))
@@ -429,7 +502,7 @@ class RadioMemoryDialog(QDialog):
                 except (KeyError, ValueError):
                     skipped += 1
                     continue
-                if m.bank not in rm.BANDS or m.channel not in rm.CHANNELS:
+                if m.bank not in rm.BANDS or m.channel not in rm.ALL_CHANNELS:
                     skipped += 1
                     continue
                 self._set_edit(m)
@@ -446,6 +519,7 @@ class RadioMemoryDialog(QDialog):
             return
         try:
             self.radio.memoryChannel.disconnect(self._on_channel)
+            self.radio.memoryFailed.disconnect(self._on_failed)
         except (RuntimeError, TypeError):
             pass
         super().closeEvent(e)

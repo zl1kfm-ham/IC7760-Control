@@ -26,7 +26,13 @@ either one on the *Select Components* page.
     channels from the radio over CI-V (`1A 00`, the same format CHIRP uses). You edit them in a table and
     write only the changed ones back, and each written channel is read back to confirm. It edits name,
     frequency, mode, DATA, filter, duplex/offset, tone/TSQL/DTCS and the D-STAR UR/R1/R2 calls, with CSV
-    export and import. Satellite memories and the scan-edge/call channels aren't covered.
+    export and import. Each band also has its scan edges (1A/1B, 2A/2B, 3A/3B) and call channels
+    (C1/C2) after channel 99, and a Scan column marks channels for select-memory scan. A frequency
+    typed into the wrong band's table is offered a channel in the right band. Satellite memories
+    aren't covered.
+  - **Scan** in each receiver's panel (CI-V `0E`): programmed, fine programmed and ΔF scans (VFO
+    mode, ΔF span ±5 kHz-±1 MHz), memory and select-memory scans (memory mode), resume on/off, and
+    STOP. Tuning, recalling a channel or VFO/MEM stops a scan. The radio chooses the edge pair.
   - **VFO / MEM** in each receiver's panel (CI-V `07` / `08 <channel>`, on that receiver's band), with
     ◀ ▶ to step through the programmed channels. The **Memories** panel lists the radio's channels for
     the active receiver's band; double-click one to recall it.

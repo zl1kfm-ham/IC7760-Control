@@ -64,7 +64,7 @@ class VfoMemBar(QWidget):
         bank = self.radio.memory_bank(self.rx)
         if bank is None:
             return
-        chans = [m.channel for m in _programmed(self.radio, bank)]
+        chans = [m.channel for m in _programmed(self.radio, bank) if m.channel in rm.CHANNELS]
         cur = self.radio.mem_channel[self.rx]
         if chans:
             later = [c for c in chans if (c > cur if d > 0 else c < cur)]
@@ -152,7 +152,7 @@ class RadioMemoriesPanel(QWidget):
         if bank is None or not self._connected():
             return
         self._asked.add(bank)
-        for ch in rm.CHANNELS:
+        for ch in rm.ALL_CHANNELS:
             self.radio.read_memory_channel(bank, ch)
         self.hint.setText("Reading the channels from the radio…")
 
@@ -185,7 +185,7 @@ class RadioMemoriesPanel(QWidget):
         for row, m in enumerate(mems):
             tone = {"Tone": f"T {m.tone:.1f}", "TSQL": f"TSQL {m.tsql:.1f}",
                     "DTCS": f"D{m.dtcs:03d}"}.get(m.tone_mode, m.tone_mode)
-            for col, text in enumerate((str(m.channel), m.name, _fmt(m), m.mode + ("-D" if m.data else ""),
+            for col, text in enumerate((rm.channel_label(m.channel), m.name, _fmt(m), m.mode + ("-D" if m.data else ""),
                                         m.duplex, tone)):
                 it = QTableWidgetItem(text)
                 it.setData(Qt.UserRole, m.channel)
@@ -213,3 +213,77 @@ class RadioMemoriesPanel(QWidget):
         it = self.table.item(row, 0)
         if it is not None:
             self.radio.set_memory_channel(self.active_rx(), it.data(Qt.UserRole))
+
+
+class ScanBar(QWidget):
+    """SCAN ▾ (programmed / fine / ΔF / memory / select memory, ΔF span, resume) and STOP,
+    for one receiver's band."""
+
+    def __init__(self, rx: int, radio: RadioController) -> None:
+        super().__init__()
+        from PySide6.QtGui import QAction, QActionGroup
+        from PySide6.QtWidgets import QMenu, QToolButton
+        self.rx, self.radio = rx, radio
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(3)
+        self.scan = QToolButton()
+        self.scan.setText("SCAN")
+        self.scan.setPopupMode(QToolButton.InstantPopup)
+        self.scan.setToolTip("Start a scan on this receiver's band")
+        menu = QMenu(self.scan)
+        vfo_hdr = menu.addAction("VFO mode")
+        vfo_hdr.setEnabled(False)
+        for kind in ("prog", "fine", "delta"):
+            menu.addAction(radio.SCANS[kind][0]).triggered.connect(
+                lambda _c=False, k=kind: radio.start_scan(rx, k))
+        span = menu.addMenu("ΔF span")
+        grp = QActionGroup(span)
+        for code, text in radio.DELTA_SPANS.items():
+            a = QAction(text, span, checkable=True)
+            a.setChecked(code == radio.delta_span)
+            a.triggered.connect(lambda _c=False, c=code: radio.set_delta_span(c))
+            grp.addAction(a)
+            span.addAction(a)
+        menu.addSeparator()
+        mem_hdr = menu.addAction("Memory mode")
+        mem_hdr.setEnabled(False)
+        for kind in ("mem", "sel"):
+            menu.addAction(radio.SCANS[kind][0]).triggered.connect(
+                lambda _c=False, k=kind: radio.start_scan(rx, k))
+        menu.addSeparator()
+        resume = QAction("Resume after a signal", menu, checkable=True)
+        resume.setChecked(radio.scan_resume)
+        resume.setToolTip("On: the scan carries on after a signal; off: it stops on the signal")
+        resume.triggered.connect(radio.set_scan_resume)
+        menu.addAction(resume)
+        menu.addSeparator()
+        menu.addAction("Scan edges and SEL channels…").triggered.connect(self._edges_help)
+        self.scan.setMenu(menu)
+        h.addWidget(self.scan)
+        self.stop = QPushButton("STOP")
+        self.stop.setToolTip("Stop the scan")
+        self.stop.setFixedWidth(52)
+        self.stop.clicked.connect(lambda: radio.stop_scan(rx))
+        h.addWidget(self.stop)
+        self.state = QLabel("")
+        h.addWidget(self.state)
+        radio.scanChanged.connect(self._on_scan)
+        self._on_scan(rx, radio.scanning[rx])
+
+    def _on_scan(self, rx: int, name: str) -> None:
+        if rx != self.rx:
+            return
+        self.state.setText(name)
+        self.stop.setEnabled(bool(name))
+        self.stop.setStyleSheet("QPushButton { background: #c0392b; color: white; }" if name else "")
+
+    def _edges_help(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+        QMessageBox.information(
+            self, "Scan edges",
+            "Programmed scan runs between a band's scan edges: the pairs 1A/1B, 2A/2B and 3A/3B, "
+            "kept with the memory channels (after channel 99) in Radio > Memory channels. "
+            "Which pair the scan uses is chosen on the radio.\n\n"
+            "Select memory scan only visits channels marked SEL in the Scan column there.\n\n"
+            "ΔF scan sweeps around the VFO frequency by the ΔF span.")

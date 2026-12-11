@@ -161,7 +161,7 @@ class SimulatorTransport(Transport):
             elif f.cmd == civ.CMD_EXT and b[:1] == b"\x00" and self.model.sel_unsel and len(b) >= 4:
                 loc = b[1:4]
                 key = (civ.bcd_be_to_int(loc[:1]), civ.bcd_be_to_int(loc[1:3]))
-                if not (1 <= key[0] <= 3 and 1 <= key[1] <= 99):
+                if not (1 <= key[0] <= 3 and 1 <= key[1] <= 107):
                     return self._reply(civ.NG)
                 if len(b) == 4:                                   # read
                     rec = self.mem_channels.get(key)
@@ -189,6 +189,22 @@ class SimulatorTransport(Transport):
             elif f.cmd == civ.CMD_VFO and not b:                  # 07: VFO mode
                 self.mem_mode = getattr(self, "mem_mode", [False, False])
                 self.mem_mode[s] = False; self._ok()
+            elif f.cmd == civ.CMD_SCAN and b:
+                # 0E: 00 stop, 01 programmed (VFO) / memory (MEM) scan, 03 dF, 12 fine,
+                # 23 select memory, A1-A7 dF span, D0/D3 resume
+                self.scan = getattr(self, "scan", [None, None])
+                mm = getattr(self, "mem_mode", [False, False])[s]
+                if b[0] == 0x00:
+                    self.scan[s] = None
+                elif b[0] in (0x01, 0x03, 0x12):
+                    self.scan[s] = ("mem" if mm else "vfo") if b[0] == 0x01 else "vfo"
+                elif b[0] == 0x23:
+                    if not mm:
+                        return self._reply(civ.NG)
+                    self.scan[s] = "mem"
+                elif not (0xA1 <= b[0] <= 0xA7 or b[0] in (0xD0, 0xD3)):
+                    return self._reply(civ.NG)
+                self._ok()
             elif f.cmd == civ.CMD_MEM:
                 # like the real IC-9700 (log 2026-12-11): 08 <ch> only picks the channel,
                 # a bare 08 switches to memory mode; in memory mode the channel loads
@@ -363,6 +379,33 @@ class SimulatorTransport(Transport):
         except RuntimeError:   # receiver went away (app closing) - just stop
             self._running = False
 
+    def _scan_step(self) -> None:
+        """A running scan moves the band's frequency (every half second in the demo)."""
+        scan = getattr(self, "scan", None)
+        if not scan:
+            return
+        self._scan_tick = getattr(self, "_scan_tick", 0) + 1
+        if self._scan_tick % 10:
+            return
+        from . import radio_memory as rm
+        with self._lock:
+            for s, kind in enumerate(scan):
+                if kind == "vfo":
+                    lo, hi = next(((a, b) for a, b in self.model.coverage if a <= self.freq[s] <= b),
+                                  (self.freq[s], self.freq[s]))
+                    nxt = self.freq[s] + 25_000
+                    self.freq[s] = nxt if nxt <= hi else lo
+                elif kind == "mem":
+                    bank = rm.band_of(self.freq[s])
+                    chans = sorted(c for (b, c) in self.mem_channels if b == bank and c < 100)
+                    if chans:
+                        cur = getattr(self, "mem_ch", [1, 1])[s]
+                        later = [c for c in chans if c > cur]
+                        ch = later[0] if later else chans[0]
+                        self.mem_ch = getattr(self, "mem_ch", [1, 1])
+                        self.mem_ch[s] = ch
+                        self.freq[s] = rm.decode(self.mem_channels[(bank, ch)]).freq
+
     def _scope_loop_inner(self) -> None:
         # IC-7760: 689 points in 1 header + 14 data packets; IC-9700: 475 points, 1 + 10
         npts = self.model.scope_points
@@ -377,6 +420,7 @@ class SimulatorTransport(Transport):
                 n = min(48_000, int(round((now - last) * 48_000)))
                 if n > 0:
                     self._make_audio(n, 48_000)
+            self._scan_step()
             if not (self.scope_on and self.scope_out):
                 continue
             if self.model.dual_scope:

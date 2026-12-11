@@ -290,6 +290,9 @@ class ReceiverStrip(QWidget):
         from .radio_mem_panel import VfoMemBar
         self.vfo_mem = VfoMemBar(rx, radio)        # VFO / memory mode for this receiver's band
         flow.addWidget(self.vfo_mem)
+        from .radio_mem_panel import ScanBar
+        self.scan_bar = ScanBar(rx, radio)         # scans on this receiver's band
+        flow.addWidget(self.scan_bar)
 
         def add_combo(name, items, label):
             c = _combo(items)

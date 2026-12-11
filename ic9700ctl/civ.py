@@ -37,6 +37,7 @@ CMD_SET_FREQ = 0x05
 CMD_SET_MODE = 0x06
 CMD_VFO = 0x07             # 07 D0 = select MAIN, 07 D1 = select SUB, 07 B0 = exchange
 CMD_MEM = 0x08             # 08 = memory mode, 08 <ch 2B BCD> = select memory channel (07 = VFO mode)
+CMD_SCAN = 0x0E            # 0E 00 stop, 01 programmed/memory, 03 dF, 12 fine, 23 select memory
 CMD_SPLIT = 0x0F
 CMD_ATT = 0x11             # one BCD byte of dB (00 = off)
 CMD_RIT = 0x21             # 21 00 offset, 21 01 RIT on/off, 21 02 dTX on/off
