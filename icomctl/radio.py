@@ -17,6 +17,8 @@ MAIN, SUB = 0, 1
 IC9700_ADDR = 0xA2        # the IC-9700's CI-V address: it has its own program, IC-9700 Control
 log = logging.getLogger("icomctl.radio")
 
+NO_REPLY_LIMIT = 15.0   # seconds without any frame from the radio before reconnecting
+
 METER_NAMES = {
     civ.MTR_S: "S", civ.MTR_PO: "Po", civ.MTR_SWR: "SWR", civ.MTR_ALC: "ALC",
     civ.MTR_COMP: "COMP", civ.MTR_VD: "Vd", civ.MTR_ID: "Id",
@@ -152,6 +154,8 @@ class RadioController(QObject):
         # refusals they are not polled again until the mode changes (or the next connect)
         self._refused: dict[tuple, int] = {}
         self.halted = False   # connected to an IC-9700: send nothing (see wrongRadio)
+        self.lost = False     # the link died (not a user disconnect): the window reconnects
+        self._last_reply = 0.0
         self.log.connect(lambda m: log.info("%s", m))
 
         self._poll = QTimer(self)
@@ -176,6 +180,8 @@ class RadioController(QObject):
         transport.on_error = self._rx_error.emit
         transport.on_audio = self._rx_audio.emit
         transport.open()
+        self.lost = False
+        self._last_reply = time.monotonic()
         self.transport = transport
         # Ask "who is there" on the broadcast address; the reply carries the radio's real CI-V address
         transport.write(civ.encode(0x00, civ.CMD_READ_ID, 0x00, ctrl=self.ctrl_addr))
@@ -215,6 +221,7 @@ class RadioController(QObject):
         return self.transport is not None
 
     def _on_error(self, msg: str) -> None:
+        self.lost = True
         self.log.emit(msg)
         self.disconnect_radio(msg)
 
@@ -422,6 +429,12 @@ class RadioController(QObject):
 
     # ------------------------------------------------------------ polling
     def _poll_once(self) -> None:
+        if self.transport and time.monotonic() - self._last_reply > NO_REPLY_LIMIT:
+            # the network session can look alive (keepalives still arrive) while the radio
+            # has stopped answering CI-V: without this every reading would freeze for good
+            log.warning("no reply from the radio for %.0f s: reconnecting", NO_REPLY_LIMIT)
+            self._on_error(f"Radio stopped answering (no reply for {NO_REPLY_LIMIT:.0f} s)")
+            return
         self._tick += 1
         t = self._tick
         if self.tx:
@@ -500,6 +513,7 @@ class RadioController(QObject):
         for f in self.parser.feed(data):
             if f.src == self.ctrl_addr:      # our own echo
                 continue
+            self._last_reply = time.monotonic()
             if f.cmd == civ.CMD_READ_ID and len(f.body) >= 2 and f.body[0] == 0x00:
                 if f.body[1] == IC9700_ADDR:
                     # an IC-9700: its commands differ (MAIN/SUB frequency, menu numbers),

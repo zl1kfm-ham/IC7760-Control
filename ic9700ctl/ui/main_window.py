@@ -174,6 +174,11 @@ class MainWindow(QMainWindow):
         r = self.radio
         r.connected.connect(self._on_connected)
         r.disconnected.connect(self._on_disconnected)
+        self._reconnect = QTimer(self)        # lost link: try the saved connection again
+        self._reconnect.setSingleShot(True)
+        self._reconnect.timeout.connect(self._try_reconnect)
+        self._reconnect_n = 0
+        self._was_demo = False
         r.freqChanged.connect(self._on_freq)
         r.modeChanged.connect(self._on_mode)
         r.filterWidthChanged.connect(self._on_width)
@@ -1080,6 +1085,10 @@ class MainWindow(QMainWindow):
         self.radio.set_ptt(on)
 
     def _toggle_connection(self) -> None:
+        if self._reconnect.isActive():         # user takes over: stop retrying
+            self._reconnect.stop()
+            self.status_lbl.setText("Not connected")
+            return
         if self.radio.is_connected:
             self.radio.disconnect_radio()
             return
@@ -1098,6 +1107,7 @@ class MainWindow(QMainWindow):
                                     "Disconnect from the radio and start demo mode?") != QMessageBox.Yes:
                 return
             self.radio.disconnect_radio()
+        self._reconnect.stop()
         from ..simulator import SimulatorTransport
         t = SimulatorTransport()
         self.radio.connect_radio(t, t.addr)
@@ -1123,6 +1133,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ radio events
     def _on_connected(self, desc: str) -> None:
         demo = bool(self.radio.transport and self.radio.transport.name == "simulator")
+        self._was_demo = demo
+        self._reconnect.stop()
         self._model_warned = False
         self.set_active_rx(self.radio.selected, send=False)
         self.status_lbl.setText(f"DEMO MODE - simulated radio, nothing is sent to a real {self.model.key}"
@@ -1134,8 +1146,33 @@ class MainWindow(QMainWindow):
         if self.settings.value("tx/amp_on", False) in (True, "true") and not self.amp_btn.isChecked():
             self.amp_btn.setChecked(True)     # amplifier mode was on last time: re-apply the limit
 
+    def _try_reconnect(self) -> None:
+        """The link to the radio was lost: connect again with the saved settings, quietly,
+        retrying less often each time (10 s, 20 s ... every 60 s) until it works."""
+        if self.radio.is_connected:
+            return
+        dlg = ConnectDialog(self)
+        if dlg.kind.currentIndex() == 3 and not dlg.lan_pass.text():
+            self.status_lbl.setText("Connection lost - press Connect… (no saved password)")
+            return
+        self._reconnect_n += 1
+        self.status_lbl.setText(f"Reconnecting (attempt {self._reconnect_n})…")
+        QApplication.processEvents()
+        try:
+            self.radio.connect_radio(dlg.build_transport(), dlg.radio_addr())
+        except Exception as e:
+            wait = min(60, 10 * (self._reconnect_n + 1))
+            log.warning("reconnect attempt %d failed: %s", self._reconnect_n, e)
+            self.status_lbl.setText(f"Connection lost - retrying in {wait} s ({e})")
+            self._reconnect.start(wait * 1000)
+
     def _on_disconnected(self, reason: str) -> None:
         self.status_lbl.setText(reason)
+        if self.radio.lost and not self._was_demo:
+            log.info("connection lost (%s): reconnecting in 10 s", reason)
+            self.status_lbl.setText(f"{reason} - reconnecting in 10 s")
+            self._reconnect_n = 0
+            self._reconnect.start(10_000)
         self.conn_btn.setText("Connect…")
         self.demo_btn.setEnabled(True)
         self.clock.set_demo(False)
