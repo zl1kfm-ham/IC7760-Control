@@ -1,4 +1,4 @@
-# Builds IC7760 Control for Windows, macOS and Linux on GitHub's machines.
+# Builds IC7760 Control and IC-9700 Control for Windows, macOS and Linux on GitHub's machines.
 # - Publishing a release: the downloads are attached to that release.
 # - Actions tab > "Build" > "Run workflow": a test build; files appear under that run's Artifacts.
 name: Build
@@ -43,6 +43,7 @@ jobs:
           fi
           python -m pip install -r requirements.txt
           QT_QPA_PLATFORM=offscreen python -m pytest -q tests
+          QT_QPA_PLATFORM=offscreen python -m pytest -q tests9700
 
       - name: Build (Windows)
         if: runner.os == 'Windows'

@@ -3,6 +3,8 @@
 # PyInstaller build for macOS and Linux (Windows uses packaging/build.ps1).
 #   pyinstaller --noconfirm --clean --distpath dist --workpath build packaging/ic7760.spec
 # macOS -> dist/IC7760 Control.app      Linux -> dist/ic7760-control/ic7760-control
+# With ICOM_APP=9700 in the environment it builds IC-9700 Control instead:
+# macOS -> dist/IC-9700 Control.app     Linux -> dist/ic9700-control/ic9700-control
 import glob
 import os
 import sys
@@ -11,13 +13,21 @@ from PyInstaller.utils.hooks import collect_all
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 sys.path.insert(0, ROOT)
-from icomctl import __version__  # noqa: E402
+IC9700 = os.environ.get("ICOM_APP") == "9700"
+if IC9700:
+    from ic9700ctl import __version__  # noqa: E402
+    PACKAGE, TITLE, LAUNCHER = "ic9700ctl", "IC-9700 Control", "launcher9700.py"
+    BUNDLE_ID, RADIO = "io.github.zl1kfm-ham.ic9700control", "IC-9700"
+else:
+    from icomctl import __version__  # noqa: E402
+    PACKAGE, TITLE, LAUNCHER = "icomctl", "IC7760 Control", "launcher.py"
+    BUNDLE_ID, RADIO = "io.github.zl1kfm-ham.ic7760control", "IC-7760"
 
 MAC = sys.platform == "darwin"
 LINUX = sys.platform.startswith("linux")
-NAME = "IC7760 Control" if MAC else "ic7760-control"
+NAME = TITLE if MAC else ("ic9700-control" if IC9700 else "ic7760-control")
 
-datas = [(os.path.join(ROOT, "icomctl", "resources"), "icomctl/resources"),
+datas = [(os.path.join(ROOT, PACKAGE, "resources"), PACKAGE + "/resources"),
          (os.path.join(ROOT, "LICENSE"), ".")]
 binaries = []
 hiddenimports = ["keyring.backends.macOS", "keyring.backends.SecretService"]
@@ -49,7 +59,7 @@ if LINUX:
     binaries.append((libs[0], "."))
 
 a = Analysis(
-    [os.path.join(ROOT, "packaging", "launcher.py")],
+    [os.path.join(ROOT, "packaging", LAUNCHER)],
     pathex=[ROOT],
     binaries=binaries,
     datas=datas,
@@ -71,22 +81,22 @@ coll = COLLECT(exe, a.binaries, a.datas, name=NAME)
 if MAC:
     app = BUNDLE(
         coll,
-        name="IC7760 Control.app",
+        name=TITLE + ".app",
         icon=os.path.join(ROOT, "packaging", "icon.png"),
-        bundle_identifier="io.github.zl1kfm-ham.ic7760control",
+        bundle_identifier=BUNDLE_ID,
         version=__version__,
         info_plist={
-            "CFBundleName": "IC7760 Control",
-            "CFBundleDisplayName": "IC7760 Control",
+            "CFBundleName": TITLE,
+            "CFBundleDisplayName": TITLE,
             "CFBundleShortVersionString": __version__,
             "CFBundleVersion": __version__,
             "LSMinimumSystemVersion": "11.0",
             "NSHighResolutionCapable": True,
             # without these macOS silently blocks the radio connection and the PC mic
             "NSLocalNetworkUsageDescription":
-                "IC7760 Control connects to your Icom IC-7760 over your local network.",
+                f"{TITLE} connects to your Icom {RADIO} over your local network.",
             "NSMicrophoneUsageDescription":
-                "IC7760 Control sends your microphone audio to the radio when you transmit "
+                f"{TITLE} sends your microphone audio to the radio when you transmit "
                 "with the PC microphone.",
         },
     )
