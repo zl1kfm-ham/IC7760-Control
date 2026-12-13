@@ -19,7 +19,7 @@ import logging
 from ..audio import AudioEngine
 from ..catserver import CatServer
 from .digital_dialog import DigitalDialog
-from .digital_panels import CwPanel, FtPanel, RttyPanel, StationDialog, TxHelper
+from .digital_panels import CwPanel, FtPanel, RttyPanel, StationDialog, TxHelper, station
 from ..digital.ftengine import FtEngine
 
 log = logging.getLogger("icomctl.ui")
@@ -33,7 +33,8 @@ from ..memories import MemoryStore
 from .panels import BandBar, DiagnosticsPanel, ReceiverStrip, ScopePanel, VfoPanel, _pair, _quiet
 from .. import bandplan
 from .panels_more import FunctionsPanel, MemoriesPanel
-from .widgets import ACCENT, SUB_ACCENT, FrequencyDisplay, StationClock, make_meters, show_tx_power
+from .widgets import (ACCENT, SUB_ACCENT, FrequencyDisplay, StationBanner, StationClock, make_meters,
+                      show_tx_power)
 
 MODE_BUTTONS = ["LSB", "USB", "CW", "CW-R", "RTTY", "AM", "FM"]
 TUNE_STEPS = [10, 50, 100, 500, 1000, 5000]
@@ -97,17 +98,19 @@ class MainWindow(QMainWindow):
         self.audio_scope = AudioScope()
         self.audio.rxAudio.connect(self.audio_scope.push)
         self.audio_bar = AudioToolBar(self.audio, self)
-        self.addToolBar(Qt.TopToolBarArea, self.audio_bar)
-        # large LOCAL / UTC clocks (and the DEMO badge) on the right of the top row
-        self.clock_bar = QToolBar("Clock")
-        self.clock_bar.setObjectName("clock_bar")
-        self.clock_bar.setMovable(False)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        self.clock_bar.addWidget(spacer)
+        # top row: callsign, name, grid and QTH, then the large LOCAL / UTC clocks (and the
+        # DEMO badge) on the right (View > Station and clocks). The audio toolbar has the row below.
+        self.station_bar = QToolBar("Station and clocks")
+        self.station_bar.setObjectName("station_bar")
+        self.station_bar.setMovable(False)
+        self.banner = StationBanner(station)
+        self.banner.clicked.connect(self._station_details)
+        self.station_bar.addWidget(self.banner)
         self.clock = StationClock()
-        self.clock_bar.addWidget(self.clock)
-        self.addToolBar(Qt.TopToolBarArea, self.clock_bar)
+        self.station_bar.addWidget(self.clock)
+        self.addToolBar(Qt.TopToolBarArea, self.station_bar)
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(Qt.TopToolBarArea, self.audio_bar)
         self.audio_bar.audioScopeToggled.connect(lambda on: self.docks["Audio scope"].setVisible(on))
         self.audio.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
         # CAT server for digital-mode programs and loggers
@@ -272,6 +275,7 @@ class MainWindow(QMainWindow):
     def _station_details(self) -> None:
         if StationDialog(self).exec() == StationDialog.Accepted:
             self.ft_panel.generate()
+            self.banner.refresh()
 
     CONTROL_DOCKS = ("Meters", "Band", "Mode / Filter", "Receiver", "Transmit",
                      "MAIN receiver", "SUB receiver", "Functions", "Memories")
@@ -508,6 +512,7 @@ class MainWindow(QMainWindow):
         dig.addSeparator()
         dig.addAction("External programs (WSJT-X, fldigi): CAT && audio…").triggered.connect(self._digital_settings)
         view.addSeparator()
+        view.addAction(self.station_bar.toggleViewAction())
         lock = view.addAction("Lock layout")
         lock.setCheckable(True)
         lock.toggled.connect(self._lock_layout)

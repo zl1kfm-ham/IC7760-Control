@@ -45,6 +45,10 @@ either one on the *Select Components* page.
     ◀ ▶ to step through the programmed channels. The **Memories** panel lists the radio's channels for
     the active receiver's band; double-click one to recall it.
   - MAIN and SUB can't be on the same band: the radio itself doesn't allow it.
+- **Station banner:** the top row of both programs shows your callsign, name, grid locator and QTH,
+  with the LOCAL / UTC clocks on the right. Click it (or Radio > *Station details…*) to change them;
+  they are shared, so entering them in one program fills in the other. Hovering shows the grid
+  square's latitude and longitude. View > *Station and clocks* hides the row.
 - Each program's **Radio** menu can open the other one, and each disconnects without changing anything if
   it finds itself connected to the other radio.
 

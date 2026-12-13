@@ -491,6 +491,114 @@ class StationClock(QWidget):
             x += self._block + 10
 
 
+def grid_to_latlon(grid: str) -> tuple[float, float] | None:
+    """Centre of a 4- or 6-character Maidenhead locator, as (latitude, longitude)."""
+    g = grid.strip().upper()
+    if len(g) not in (4, 6) or not (g[0:2].isalpha() and g[2:4].isdigit()) \
+            or not ("A" <= g[0] <= "R" and "A" <= g[1] <= "R"):
+        return None
+    lon = (ord(g[0]) - 65) * 20 - 180 + int(g[2]) * 2
+    lat = (ord(g[1]) - 65) * 10 - 90 + int(g[3])
+    if len(g) == 6:
+        if not ("A" <= g[4] <= "X" and "A" <= g[5] <= "X"):
+            return None
+        lon += (ord(g[4]) - 65) * 5 / 60 + 2.5 / 60
+        lat += (ord(g[5]) - 65) * 2.5 / 60 + 1.25 / 60
+    else:
+        lon += 1.0
+        lat += 0.5
+    return lat, lon
+
+
+def latlon_text(lat: float, lon: float) -> str:
+    return f"{abs(lat):.2f}°{'N' if lat >= 0 else 'S'} {abs(lon):.2f}°{'E' if lon >= 0 else 'W'}"
+
+
+class StationBanner(QWidget):
+    """The station's callsign, name, grid locator and QTH across the top of the window.
+    get_station() returns the details (see digital_panels.station); clicking opens the
+    Station details dialog. Re-reads every few seconds, so details entered in the other
+    program appear here too."""
+
+    clicked = Signal()
+
+    def __init__(self, get_station, parent=None) -> None:
+        super().__init__(parent)
+        from PySide6.QtCore import QTimer
+        self.get_station = get_station
+        self.st: dict = {}
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setFixedHeight(46)                 # the same height as the clocks beside it
+        self.setMinimumWidth(160)
+        self.setCursor(Qt.PointingHandCursor)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(3000)
+        self.refresh()
+
+    def refresh(self) -> None:
+        st = {k: (self.get_station().get(k) or "").strip() for k in ("call", "name", "grid", "qth")}
+        if st == self.st:
+            return
+        self.st = st
+        tip = ["Click to change the station details (shared by IC7760 Control and IC-9700 Control)"]
+        ll = grid_to_latlon(st["grid"]) if st["grid"] else None
+        if ll:
+            tip.insert(0, f"{st['grid']}: {latlon_text(*ll)} (centre of the square)")
+        self.setToolTip("\n".join(tip))
+        self.update()
+
+    def parts(self) -> list[tuple[str, str]]:
+        """(kind, text) pieces drawn after the callsign."""
+        st = self.st
+        out = []
+        if st.get("name"):
+            out.append(("name", st["name"]))
+        if st.get("grid"):
+            out.append(("grid", st["grid"]))
+        if st.get("qth"):
+            out.append(("qth", st["qth"]))
+        return out
+
+    def mousePressEvent(self, e) -> None:
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        h = self.height()
+        r = QRectF(2, 2, self.width() - 4, h - 4)
+        p.setBrush(_alpha(PANEL, 220))
+        p.setPen(QPen(_alpha(ACCENT, 90), 1))
+        p.drawRoundedRect(r, 5, 5)
+        x = 14.0
+        call = self.st.get("call", "")
+        if not call:
+            p.setFont(mono_font(13)); p.setPen(TEXT_DIM)
+            p.drawText(QRectF(x, 0, self.width() - x - 10, h), Qt.AlignVCenter | Qt.AlignLeft,
+                       "Click to enter your callsign, name, grid locator and QTH")
+            return
+        f = mono_font(24, True)
+        p.setFont(f); p.setPen(ACCENT)
+        p.drawText(QRectF(x, 0, 1000, h), Qt.AlignVCenter | Qt.AlignLeft, call)
+        x += QFontMetricsF(f).horizontalAdvance(call) + 18
+        for kind, text in self.parts():
+            if x > self.width() - 40:
+                break
+            p.setPen(TEXT_DIM); p.setFont(mono_font(11, True))
+            label = {"name": "", "grid": "GRID", "qth": "QTH"}[kind]
+            if label:
+                p.drawText(QRectF(x, 0, 60, h), Qt.AlignVCenter | Qt.AlignLeft, label)
+                x += QFontMetricsF(mono_font(11, True)).horizontalAdvance(label) + 6
+            tf = mono_font(17, kind != "qth")
+            p.setFont(tf); p.setPen(SUB_ACCENT if kind == "grid" else TEXT)
+            avail = self.width() - x - 12
+            shown = QFontMetricsF(tf).elidedText(text, Qt.ElideRight, avail)
+            p.drawText(QRectF(x, 0, avail, h), Qt.AlignVCenter | Qt.AlignLeft, shown)
+            x += QFontMetricsF(tf).horizontalAdvance(shown) + 22
+
+
 def _nice_step(span: float, target: int = 8) -> float:
     """Round label step (1/2/2.5/5 x 10^n Hz) giving at most `target` divisions across span."""
     if span <= 0:

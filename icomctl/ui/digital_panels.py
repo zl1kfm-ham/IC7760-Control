@@ -35,10 +35,31 @@ RPT_RE = re.compile(r"^R?[+-][0-9]{1,2}$")
 
 
 # ---------------------------------------------------------------- station details
+# callsign, grid, name and QTH are shared by IC7760 Control and IC-9700 Control, so they are
+# entered once (each program's own copy is still read if the shared one is empty)
+SHARED_STATION = ("icomctl", "Station")
+SHARED_KEYS = ("call", "grid", "name", "qth")
+
+
 def station() -> dict:
     s = QSettings()
-    return {k: str(s.value(f"station/{k}", d) or d) for k, d in
-            (("call", ""), ("grid", ""), ("name", ""), ("qth", ""), ("ntp", "pool.ntp.org"))}
+    shared = QSettings(*SHARED_STATION)
+    out = {k: str(s.value(f"station/{k}", d) or d) for k, d in
+           (("call", ""), ("grid", ""), ("name", ""), ("qth", ""), ("ntp", "pool.ntp.org"))}
+    for k in SHARED_KEYS:
+        v = str(shared.value(k, "") or "")
+        if v:
+            out[k] = v
+    return out
+
+
+def save_station(call: str, grid: str, name: str, qth: str) -> None:
+    """Store the station details for this program and the other one."""
+    s, shared = QSettings(), QSettings(*SHARED_STATION)
+    for k, v in (("call", call), ("grid", grid), ("name", name), ("qth", qth)):
+        s.setValue(f"station/{k}", v)
+        shared.setValue(k, v)
+    shared.sync()
 
 
 class StationDialog(QDialog):
@@ -70,11 +91,10 @@ class StationDialog(QDialog):
         f.addRow(bb)
 
     def accept(self) -> None:
+        g = self.grid.text().strip()
+        save_station(self.call.text().strip().upper(), g[:4].upper() + g[4:6].lower(),
+                     self.name.text().strip(), self.qth.text().strip())
         s = QSettings()
-        s.setValue("station/call", self.call.text().strip().upper())
-        s.setValue("station/grid", self.grid.text().strip()[:4].upper() + self.grid.text().strip()[4:6].lower())
-        s.setValue("station/name", self.name.text().strip())
-        s.setValue("station/qth", self.qth.text().strip())
         s.setValue("station/ntp", self.ntp.text().strip() or "pool.ntp.org")
         bandplan.region().set(self.region.currentData())
         super().accept()

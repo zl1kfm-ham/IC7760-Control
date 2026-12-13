@@ -6,7 +6,7 @@ A separate program from IC7760 Control (package icomctl), so work on one radio c
 break the other. It started as a copy of the 0.9.0 two-radio code."""
 from pathlib import Path
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 APP_TITLE = "IC-9700 Control"
 
 
