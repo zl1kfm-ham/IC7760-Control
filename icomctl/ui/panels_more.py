@@ -126,7 +126,7 @@ class MemoriesPanel(QWidget):
 
     COLS = ["Name", "MHz", "Mode", "FIL", "Note"]
 
-    def __init__(self, store: MemoryStore, radio: RadioController, active_rx) -> None:
+    def __init__(self, store: MemoryStore, radio: RadioController, active_rx, open_radio=None) -> None:
         super().__init__()
         self.store, self.radio, self.active_rx = store, radio, active_rx
         lay = QVBoxLayout(self)
@@ -139,6 +139,12 @@ class MemoriesPanel(QWidget):
                               ("Import…", "Add memories from a CSV file", self._import),
                               ("Export…", "Save all memories to a CSV file", self._export)):
             b = QPushButton(text); b.setToolTip(tip); b.clicked.connect(fn)
+            flow.addWidget(b)
+        if open_radio is not None:
+            b = QPushButton("Radio channels…")
+            b.setToolTip("The IC-7760's own memory channels: read them, edit them, write them back, "
+                         "and copy them to or from this list")
+            b.clicked.connect(open_radio)
             flow.addWidget(b)
         lay.addWidget(bar)
         self.table = QTableWidget(0, len(self.COLS))

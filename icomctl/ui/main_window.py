@@ -137,7 +137,8 @@ class MainWindow(QMainWindow):
         # phase 4 panels
         docs = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation) or str(Path.home())
         self.memory_store = MemoryStore(Path(docs) / "memories.json")
-        self.memories_panel = MemoriesPanel(self.memory_store, self.radio, lambda: self.active_rx)
+        self.memories_panel = MemoriesPanel(self.memory_store, self.radio, lambda: self.active_rx,
+                                            open_radio=self.open_radio_memories)
         self.functions_panel = FunctionsPanel(self.radio)
 
         self._build_docks(mbox, self._build_controls())
@@ -481,6 +482,7 @@ class MainWindow(QMainWindow):
         radio.addAction("Demo mode (no radio needed)").triggered.connect(self.start_demo)
         radio.addAction("Capture 10 s of radio data").triggered.connect(self._start_capture)
         radio.addAction("Station details…").triggered.connect(self._station_details)
+        radio.addAction("Radio memory channels…").triggered.connect(self.open_radio_memories)
         radio.addSeparator()
         # the IC-9700 has its own program
         radio.addAction("Open IC-9700 Control").triggered.connect(lambda: self.open_other_program())
@@ -1102,6 +1104,20 @@ class MainWindow(QMainWindow):
             _quiet(s, lambda: s.setValue(value))
         if name == "PWR":
             self.pwr_lbl.setText(f"{self.level_to_watts(value):.0f} W")
+
+    def open_radio_memories(self) -> None:
+        """The radio's own memory channels, read from and written to the IC-7760."""
+        from .radio_memory_dialog import RadioMemoryDialog
+        dlg = getattr(self, "_radio_mem_dlg", None)
+        if dlg is None or not dlg.isVisible():
+            dlg = self._radio_mem_dlg = RadioMemoryDialog(
+                self.radio, self.memory_store, lambda: self.active_rx,
+                on_store_changed=self.memories_panel.refresh, parent=self)
+            dlg.setAttribute(Qt.WA_DeleteOnClose)
+            dlg.destroyed.connect(lambda: setattr(self, "_radio_mem_dlg", None))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
 
     def open_other_program(self, demo: bool = False) -> None:
         """Start IC-9700 Control: a separate program with its own window and settings."""

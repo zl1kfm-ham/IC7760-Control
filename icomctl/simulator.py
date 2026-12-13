@@ -40,6 +40,14 @@ class SimulatorTransport(Transport):
         self.levels.update({0x0E: 128, 0x15: 100, 0x0C: 120, 0x09: 128, 0x16: 100})
         self.tx_audio_samples = 0
         self.cw_sent: list[str] = []
+        # the radio's memory channels (1A 00): channel -> record; a few for the demo
+        from . import radio_memory as rm
+        self.mem_channels: dict[int, bytes] = {}
+        for ch, hz, mode, data, name in ((1, 3_573_000, "USB", 1, "80m FT8"), (2, 7_074_000, "USB", 1, "40m FT8"),
+                                         (3, 14_200_000, "USB", 0, "20m SSB"), (4, 14_030_000, "CW", 0, "20m CW"),
+                                         (10, 29_600_000, "FM", 0, "10m FM")):
+            self.mem_channels[ch] = rm.encode(rm.RadioMemory(ch, empty=False, freq=hz, mode=mode, data=data,
+                                                             name=name))
         self._demo = None              # demo signals for the built-in decoders (see _make_audio)
         self.sub_rx = False      # start with the SUB receiver off, like a radio in single watch
         self.scope_dual = False  # like the IC-7760: SUB sweeps only stream in dual-scope mode
@@ -177,6 +185,22 @@ class SimulatorTransport(Transport):
                     self._ok()
             elif f.cmd == civ.CMD_RX and len(b) >= 2:
                 self._handle_rx(b)
+            elif f.cmd == civ.CMD_EXT and b[:1] == b"\x00" and len(b) >= 3:   # memory contents
+                from . import radio_memory as rm
+                ch = civ.bcd_be_to_int(b[1:3])
+                if ch not in rm.ALL_CHANNELS:
+                    return self._reply(civ.NG)
+                if len(b) == 3:                                   # read
+                    rec = self.mem_channels.get(ch)
+                    self._reply(f.cmd, 0x00, rec if rec else bytes(b[1:3]) + b"\xff")
+                elif len(b) == 4 and b[3] == 0xFF:                # clear
+                    self.mem_channels.pop(ch, None); self._ok()
+                elif len(b) == 1 + rm.RECORD_LEN:                 # write
+                    if not rm.LOW_HZ <= civ.bcd_to_freq(b[4:9]) <= rm.HIGH_HZ:
+                        return self._reply(civ.NG)
+                    self.mem_channels[ch] = bytes(b[1:]); self._ok()
+                else:
+                    self._reply(civ.NG)
             elif f.cmd == civ.CMD_EXT and b[:3] == b"\x05\x01\x29":     # DATA OFF MOD
                 if len(b) > 3:
                     self.data_off_mod = b[3]; self._ok()

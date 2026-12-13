@@ -12,6 +12,14 @@ either one on the *Select Components* page.
 - **IC7760 Control** (`icomctl`, version 0.8.x): the IC-7760 program. It's the 0.8.5 code plus the
   S-meter showing TX power while transmitting, and no longer re-reading settings the radio refuses.
   Its settings, logs and captures are where they always were (`Documents\IC7760 Control`).
+  - **Radio memory channels** (Radio > *Radio memory channels…*, or *Radio channels…* in the
+    Memories panel): reads the IC-7760's own 99 channels and the P1/P2 scan edges over CI-V
+    (`1A 00`), lets you edit name (10 characters), frequency, mode, DATA1-3, filter, FM tone/TSQL and
+    the SEL mark in a table, and writes back only the changed channels, reading each one back.
+    *To program list* copies selected channels into the program's own Memories list;
+    *From program list…* puts the program's memories into empty channels. CSV export/import too.
+    The record layout comes from the IC-7760 CI-V reference; which half of the DATA/tone byte
+    holds which hasn't been checked on a radio yet, so test with a spare channel first.
 - **IC-9700 Control** (`ic9700ctl`, version 0.1.x): the IC-9700 program, installed in the
   `IC-9700 Control` subfolder. It has its own settings and `Documents\IC-9700 Control`.
   - **One scope**, which follows the selected band.
@@ -203,6 +211,7 @@ Audio streaming (port 50003) is not built yet.
 | Meters: S, Po, SWR, ALC, COMP, Vd, Id with peak hold | done |
 | AF / RF / SQL / NR / RF power / MIC gain | done |
 | Band buttons with per-band memory, SPLIT, M⇄S, PTT with a TX-enable interlock | done |
+| The radio's own memory channels: read, edit, write, copy to/from the program's list (1A 00) | done; not yet tested on the radio |
 
 ## Roadmap
 

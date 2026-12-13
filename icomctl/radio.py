@@ -9,7 +9,7 @@ import time
 import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from . import civ
+from . import civ, radio_memory
 from .scheduler import PRIO_POLL, PRIO_PTT, PRIO_READ, PRIO_SET, CivScheduler, Command
 from .transports import Transport
 
@@ -109,6 +109,8 @@ class RadioController(QObject):
     audioFrame = Signal(object, int)          # receive audio: np.float32 samples, sample rate
     dataOffModChanged = Signal(int)           # DATA OFF MOD value read from the radio
     dataModChanged = Signal(int)              # DATA MOD value read from the radio
+    memoryChannel = Signal(object)            # radio_memory.RadioMemory read from the radio (1A 00)
+    memoryFailed = Signal(int, str)           # channel, why: a 1A 00 read/write refused or lost
     aboutToDisconnect = Signal()              # last chance to queue "put it back" commands
 
     _rx_bytes = Signal(bytes)                 # thread -> Qt marshalling
@@ -156,6 +158,7 @@ class RadioController(QObject):
         self.halted = False   # connected to an IC-9700: send nothing (see wrongRadio)
         self.lost = False     # the link died (not a user disconnect): the window reconnects
         self._last_reply = 0.0
+        self.mem_cache: dict = {}               # channel -> RadioMemory read from the radio
         self.log.connect(lambda m: log.info("%s", m))
 
         self._poll = QTimer(self)
@@ -174,6 +177,7 @@ class RadioController(QObject):
         self.radio_addr = radio_addr
         self.parser = civ.FrameParser()
         self._refused.clear()
+        self.mem_cache.clear()
         self.halted = False
         self.sched.clear()
         transport.on_data = self._rx_bytes.emit
@@ -234,6 +238,8 @@ class RadioController(QObject):
                 log.warning("radio won't read S-meters per receiver; using one S-meter "
                             "for the selected receiver")
                 self.log.emit("This radio reads one S-meter (the selected receiver)")
+        if isinstance(c.key, tuple) and c.key[:1] in (("rmem",), ("rmem-w",)):
+            self.memoryFailed.emit(c.key[1], what)   # NG or no answer
         if what.startswith("rejected"):
             if c.is_read:
                 k = (c.cmd, c.payload)
@@ -281,6 +287,22 @@ class RadioController(QObject):
         if not self.transport or self.halted or self._refused.get((cmd, payload), 0) >= 3:
             return
         self.sched.submit_read(cmd, *payload, key=key, prio=prio)
+
+    # -- the radio's own memory channels (1A 00), for reading and programming them from the PC
+    def read_memory_channel(self, channel: int, prio: int = PRIO_POLL) -> None:
+        """Read one channel; the answer arrives as memoryChannel. Bulk reads go in with the
+        background polling so the display keeps updating."""
+        payload = tuple(radio_memory.read_payload(channel))
+        self._refused.pop((civ.CMD_EXT, payload), None)   # asked for again: always ask the radio
+        # as separate ints, so the scheduler matches the reply on its 00 sub-command
+        self.read(civ.CMD_EXT, *radio_memory.read_payload(channel), key=("rmem", channel), prio=prio)
+
+    def write_memory_channel(self, m) -> None:
+        """Write (or clear, if m.empty) one channel, then read it back to show what the radio kept."""
+        self.send(civ.CMD_EXT, 0x00, radio_memory.encode(m), key=("rmem-w", m.channel))
+        log.info("memory ch %s: %s", m.label,
+                 "clear" if m.empty else f"{m.freq} Hz {m.mode_label} '{m.name}'")
+        self.read_memory_channel(m.channel, prio=PRIO_READ)
 
     def set_freq(self, rx: int, hz: int) -> None:
         hz = max(30_000, min(60_000_000, int(hz)))
@@ -560,6 +582,11 @@ class RadioController(QObject):
             self._update_mode(b[0], b[1], b[3], bool(b[2]))
         elif f.cmd == civ.CMD_RX and len(b) >= 3:
             self._rx_reply(b[0], b[1], b[2:])
+        elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x00:
+            m = radio_memory.decode(b[1:])
+            if m is not None:
+                self.mem_cache[m.channel] = m
+                self.memoryChannel.emit(m)
         elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == b"\x01\x29":
             self.dataOffModChanged.emit(b[3])
         elif f.cmd == civ.CMD_EXT and len(b) >= 4 and b[0] == 0x05 and b[1:3] == b"\x01\x30":
