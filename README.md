@@ -100,10 +100,25 @@ To build on a Mac or a Linux PC yourself, run `bash packaging/build_unix.sh` (se
 The toolbar at the top of the window:
 - **RX audio, Radio / PC / Both.** In *PC* mode the radio speaker is muted by setting both receivers' AF
   gain to 0. Your levels are remembered and put back when you switch modes or disconnect.
-- **TX audio, Radio mic / PC mic.** The app sets the radio's **DATA OFF MOD** to MIC, or to LAN (USB on a
-  USB cable). The radio's original value is restored on disconnect. The PC mic is only sent while PTT is on.
-- **Audio scope** shows or hides the FFT and oscilloscope. **Audio devices…** picks the PC speakers and
-  microphone, and the radio's "USB Audio CODEC" when you connect by USB.
+- **TX audio** chooses where voice-mode transmit audio comes from: one of the radio's inputs, or the
+  PC mic. The app sets the radio's **DATA OFF MOD** to match (PC mic = LAN, or USB on a USB cable), and
+  puts the original value back on disconnect. The PC mic is only sent while PTT is on.
+  - IC-9700: MIC, ACC, MIC+ACC, USB, MIC+USB, LAN.
+  - IC-7760: MIC, USB, LAN. ACC isn't offered yet because its menu value isn't known.
+- **Processing…** is PC-side audio processing, like AetherSDR's client audio chain:
+  - Receive (what you hear on the PC): equaliser (low cut, high cut, six bands), noise gate, AGC.
+  - Transmit (the PC mic): equaliser, noise gate, compressor.
+  - Each side has a **BYPASS** that turns every stage off at once.
+  - Only the PC speakers and PC mic are processed. Digital programs, decoders and the audio scope
+    always get the radio's audio unchanged.
+- **● REC** records what you hear on receive and what is sent on transmit to one WAV file in
+  Documents\<program>\recordings. Right-click it to open the folder.
+- **Audio scope** shows or hides the FFT and oscilloscope.
+- **Audio settings…** has:
+  - the PC speakers and microphone, and the radio's "USB Audio CODEC" when you connect by USB;
+  - the **audio buffer** (60 ms on a LAN; more for Wi-Fi or internet links);
+  - **audio boost** (+6 to +18 dB for quiet audio, with peaks rounded off instead of clipping);
+  - the **data-mode input** (DATA MOD) for USB-D and the like.
 
 Over the network, audio is the radio's LAN stream: 48 kHz, 16-bit mono.
 

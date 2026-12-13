@@ -41,6 +41,7 @@ class RadioModel:
     menu_data_off_mod: bytes     # 1A 05 <these two bytes>
     menu_data_mod: bytes
     mod_values: dict             # "MIC" / "USB" / "LAN" -> value for those menu items
+    mod_inputs: dict             # every transmit input offered, in menu order
     rit_max: int = 9999          # RIT offset limit, Hz
     # 25/26 frequency and mode: False = 00 MAIN / 01 SUB (IC-7760);
     # True = 00 the selected band / 01 the other band (IC-9700)
@@ -114,6 +115,8 @@ IC7760 = RadioModel(
     scope_modes={0: "Center", 1: "Fixed", 2: "Scroll-C"},
     menu_data_off_mod=b"\x01\x29", menu_data_mod=b"\x01\x30",
     mod_values={"MIC": 0x00, "USB": 0x01, "LAN": 0x09},
+    # ACC and the mixed inputs: values not known for the IC-7760, so not offered
+    mod_inputs={"MIC": 0x00, "USB": 0x01, "LAN": 0x09},
 )
 
 IC9700 = RadioModel(
@@ -131,6 +134,8 @@ IC9700 = RadioModel(
     scope_modes={0: "Center", 1: "Fixed", 2: "Scroll-C", 3: "Scroll-F"},
     menu_data_off_mod=b"\x01\x15", menu_data_mod=b"\x01\x16",
     mod_values={"MIC": 0x00, "USB": 0x03, "LAN": 0x05},
+    # the radio menu order: MIC, ACC, MIC,ACC, USB, MIC,USB, LAN
+    mod_inputs={"MIC": 0x00, "ACC": 0x01, "MIC+ACC": 0x02, "USB": 0x03, "MIC+USB": 0x04, "LAN": 0x05},
     rit_max=999,
     sel_unsel=True,
     sim_freqs=(144_174_000, 432_174_000),

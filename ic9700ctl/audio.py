@@ -26,9 +26,13 @@ import collections
 import logging
 import threading
 import time
+from datetime import datetime
+from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QTimer, Signal
+
+from . import audiofx
 
 RATE = 48_000
 BLOCK = 960                 # 20 ms
@@ -39,10 +43,23 @@ log = logging.getLogger("icomctl.audio")
 
 ROUTES = ("radio", "pc", "both")
 TX_SOURCES = ("radio", "pc")
+BUFFER_CHOICES = (60, 100, 200, 400, 1000)   # ms of audio held before playing (jitter cushion)
+BOOST_CHOICES = (0, 6, 12, 18)               # dB of extra PC speaker gain
 def _mod(name: str) -> int:
     """MIC / USB / LAN value for the DATA (OFF) MOD menu items - differs per radio model."""
     from . import models
     return models.current().mod_values[name]
+
+
+def tx_inputs() -> dict:
+    """The radio's transmit audio inputs (DATA OFF MOD / DATA MOD values) for this model."""
+    from . import models
+    return models.current().mod_inputs
+
+
+def recordings_folder() -> Path:
+    from . import DOCS_FOLDER
+    return DOCS_FOLDER() / "recordings"
 
 
 def _sd():
@@ -141,6 +158,10 @@ class SampleFifo:
             self._len -= n
         return out
 
+    def set_max(self, max_len: int) -> None:
+        with self._lock:
+            self._max = max_len
+
     @property
     def level_ms(self) -> float:
         return 1000 * self._len / RATE
@@ -155,6 +176,7 @@ class SampleFifo:
 class AudioEngine(QObject):
     rxAudio = Signal(object, int)      # every receive block (for the audio scope)
     micLevel = Signal(float)           # 0..1 peak of the PC microphone
+    recordingChanged = Signal(str)     # file being recorded, "" when stopped
     status = Signal(str)
 
     _mic_level = Signal(float)
@@ -178,9 +200,19 @@ class AudioEngine(QObject):
         self.dig_out_name = s.value("digital/rx_to_apps", "")
         self.dig_in_name = s.value("digital/tx_from_apps", "")
         self.digital_tx = False           # current transmission is keyed by a CAT program
+        # data modes (USB-D...): radio input to use when no digital program is set up here;
+        # "" leaves the radio's own DATA MOD setting alone
+        self.data_input = s.value("audio/data_input", "")
+        self._dm_user = False
+        self.buffer_ms = int(s.value("audio/buffer_ms", 60))
+        self.rx_fx = audiofx.Chain("rx", audiofx.FxSettings.from_json(s.value("audio/fx_rx", "")))
+        self.tx_fx = audiofx.Chain("tx", audiofx.FxSettings.from_json(s.value("audio/fx_tx", "")))
+        self.rx_fx.boost_db = float(s.value("audio/boost_db", 0))
+        self.recorder: audiofx.Recorder | None = None
         self.fifo = SampleFifo(MAX_BUFFER)
         self.usb_tx_fifo = SampleFifo(MAX_BUFFER)
         self.dig_fifo = SampleFifo(MAX_BUFFER)
+        self.set_buffer(self.buffer_ms, save=False)
         self._out = self._mic = self._usb_in = self._usb_out = self._dig_out = self._dig_in = None
         self._orig_data_mod: int | None = None
         self.transmitting = False
@@ -228,6 +260,7 @@ class AudioEngine(QObject):
         self.apply_route()
         self.apply_tx_source()
         self.apply_digital()
+        self.apply_data_input()
 
     # ------------------------------------------------------------ digital modes
     def set_digital(self, enabled: bool, rx_to_apps: str, tx_from_apps: str) -> None:
@@ -256,7 +289,7 @@ class AudioEngine(QObject):
             log.info("radio DATA MOD was %02X", value)
 
     def _dig_out_cb(self, outdata, frames, _time, _status) -> None:
-        outdata[:, 0] = self.dig_fifo.pull(frames, PREFILL)
+        outdata[:, 0] = self.dig_fifo.pull(frames, self.prefill)
         if outdata.shape[1] > 1:
             outdata[:, 1] = outdata[:, 0]
 
@@ -264,6 +297,7 @@ class AudioEngine(QObject):
         if not (self.transmitting and self.digital_tx) or self._gen is not None:
             return
         s = indata[:, 0].astype(np.float32).copy()
+        self._record(s, tx=True)
         if self.mode == "usb":
             self.usb_tx_fifo.push(s)
         elif self.radio.transport is not None and hasattr(self.radio.transport, "send_audio"):
@@ -276,13 +310,15 @@ class AudioEngine(QObject):
             self.radio.set_data_off_mod(self._orig_mod)
         if self._gen is not None:
             self.stop_generated()
-        if (self._orig_data_mod is not None and (self.digital_enabled or self._dm_forced)
+        if (self._orig_data_mod is not None and (self.digital_enabled or self._dm_forced or self._dm_user)
                 and self.radio.is_connected):
             self.radio.set_data_mod(self._orig_data_mod)
         self._dm_forced = False
+        self._dm_user = False
         self._close_all()
 
     def _close_all(self) -> None:
+        self.stop_recording()
         for attr in ("_out", "_mic", "_usb_in", "_usb_out", "_dig_out", "_dig_in"):
             self._close(attr)
         self.fifo.clear()
@@ -306,6 +342,54 @@ class AudioEngine(QObject):
                      ("mic_gain", self.mic_gain), ("out", self.out_name), ("in", self.in_name),
                      ("usb_rx", self.usb_rx_name), ("usb_tx", self.usb_tx_name)):
             s.setValue(f"audio/{k}", v)
+        s.setValue("audio/data_input", self.data_input)
+        s.setValue("audio/buffer_ms", self.buffer_ms)
+        s.setValue("audio/boost_db", self.rx_fx.boost_db)
+        s.setValue("audio/fx_rx", self.rx_fx.settings.to_json())
+        s.setValue("audio/fx_tx", self.tx_fx.settings.to_json())
+
+    # ------------------------------------------------------------ buffer, boost, processing
+    def set_buffer(self, ms: int, save: bool = True) -> None:
+        """Audio held before playing: more rides out network hiccups (Wi-Fi, internet),
+        less answers sooner. The FIFO may hold up to 340 ms more than that."""
+        self.buffer_ms = max(20, min(1000, int(ms)))
+        self.prefill = RATE * self.buffer_ms // 1000
+        for f in (self.fifo, self.dig_fifo):
+            f.set_max(self.prefill + RATE * 340 // 1000)
+            f.clear()
+        if save:
+            self.save()
+
+    def set_boost(self, db: float) -> None:
+        self.rx_fx.boost_db = max(0.0, float(db))
+        self.save()
+
+    def set_fx(self, side: str, settings: audiofx.FxSettings) -> None:
+        (self.rx_fx if side == "rx" else self.tx_fx).update(settings)
+        self.save()
+
+    # ------------------------------------------------------------ recording
+    def start_recording(self, folder: Path | None = None) -> Path:
+        """Record what you hear on receive and what is sent on transmit, to one WAV file."""
+        self.stop_recording()
+        folder = Path(folder) if folder else recordings_folder()
+        path = folder / datetime.now().strftime("%Y%m%d-%H%M%S.wav")
+        self.recorder = audiofx.Recorder(path)
+        self.recordingChanged.emit(str(path))
+        return path
+
+    def stop_recording(self) -> float:
+        rec, self.recorder = self.recorder, None
+        if rec is None:
+            return 0.0
+        secs = rec.close()
+        self.recordingChanged.emit("")
+        return secs
+
+    def _record(self, x: np.ndarray, tx: bool) -> None:
+        rec = self.recorder
+        if rec is not None and tx == self.transmitting:
+            rec.write(x)
 
     def set_route(self, route: str) -> None:
         self.route = route
@@ -383,13 +467,16 @@ class AudioEngine(QObject):
             # recent receive level, for the log (is the radio sending audio at all?)
             pk = float(np.max(np.abs(samples)))
             self.rx_peak = max(pk, getattr(self, "rx_peak", 0.0) * 0.995)
+        heard = samples
         if self._out is not None:
-            self.fifo.push(samples)
+            heard = self.rx_fx.process(samples)     # PC speaker path only
+            self.fifo.push(heard)
+        self._record(heard, tx=False)
         if self._dig_out is not None:
             self.dig_fifo.push(samples)
 
     def _out_cb(self, outdata, frames, _time, _status) -> None:
-        outdata[:, 0] = self.fifo.pull(frames, PREFILL) * self.volume
+        outdata[:, 0] = self.fifo.pull(frames, self.prefill) * self.volume
         if outdata.shape[1] > 1:
             outdata[:, 1] = outdata[:, 0]
 
@@ -404,7 +491,27 @@ class AudioEngine(QObject):
         else:
             self._close("_mic")
             self._mic_level.emit(0.0)
+            inputs = tx_inputs()
+            name = "MIC" if self.tx_source == "radio" else self.tx_source
+            if name in inputs and name != "MIC":
+                self.radio.set_data_off_mod(inputs[name])
+                return
             self.radio.set_data_off_mod(_mod("MIC"))
+
+    def apply_data_input(self) -> None:
+        """Data modes take their audio from the input chosen here (unless a digital program
+        set up in Digital / CAT already decides it). Put back on disconnect."""
+        if self.mode is None or self.digital_enabled or not self.data_input:
+            return
+        value = tx_inputs().get(self.data_input)
+        if value is not None:
+            self._dm_user = True
+            self.radio.set_data_mod(value)
+
+    def set_data_input(self, name: str) -> None:
+        self.data_input = name
+        self.save()
+        self.apply_data_input()
 
     def _remember_mod(self, value: int) -> None:
         if self._orig_mod is None:        # first reading after connect = the user's own setting
@@ -462,6 +569,7 @@ class AudioEngine(QObject):
         if target > self._gen_pos:
             chunk = g[self._gen_pos:target]
             self._gen_pos = target
+            self._record(chunk, tx=True)
             if self.mode == "usb":
                 self.usb_tx_fifo.push(chunk.copy())
             elif self.radio.transport is not None and hasattr(self.radio.transport, "send_audio"):
@@ -471,11 +579,14 @@ class AudioEngine(QObject):
 
     def _mic_cb(self, indata, frames, _time, _status) -> None:
         s = indata[:, 0].astype(np.float32) * self.mic_gain
+        if self.tx_fx.active:
+            s = self.tx_fx.process(s)
         self._mic_level.emit(float(min(1.0, np.max(np.abs(s)) if len(s) else 0.0)))
         if self._gen is not None:
             return     # a built-in mode is sending its own audio
         if not (self.transmitting and self.tx_source == "pc") or self.digital_tx:
             return     # (a CAT-keyed transmission takes its audio from the digital app instead)
+        self._record(s, tx=True)
         if self.mode == "usb":
             self.usb_tx_fifo.push(s.copy())
         elif self.radio.transport is not None and hasattr(self.radio.transport, "send_audio"):
