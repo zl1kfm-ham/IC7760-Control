@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Finding the other radio's program on Windows, macOS and Linux (both directions)."""
+import sys
+
 import pytest
 
 import ic9700ctl.other_program as from_9700
@@ -13,6 +15,7 @@ SIDES = [(from_7760, "IC7760 Control", "ic7760-control", "IC7760-Control-"),
 def _file(p):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"")
+    p.chmod(0o755)              # a real program is runnable
     return p
 
 
@@ -92,3 +95,11 @@ def test_windows_unchanged(tmp_path, mod, me, _l, _p):
         exe = _file(tmp_path / me / f"{me}.exe")
         other = _file(tmp_path / f"{mod.NAME}.exe")
     assert _run(mod, "win32", exe, tmp_path / "home") == (str(other), [])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no 'runnable' file flag")
+def test_linux_skips_files_that_cannot_run(tmp_path):
+    exe = _file(tmp_path / "ic7760-control" / "ic7760-control")
+    other = _file(tmp_path / "ic9700-control" / "ic9700-control")
+    other.chmod(0o644)          # e.g. an AppImage downloaded without chmod +x
+    assert _run(from_7760, "linux", exe, tmp_path / "home") is None
